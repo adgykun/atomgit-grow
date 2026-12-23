@@ -1,0 +1,67 @@
+name: diag-dom3
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          python -m pip install playwright
+          python -m playwright install chromium --with-deps
+      - name: Diagnose task-59 completion mechanism
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+        run: |
+          python - <<'PY'
+          import time, json, os
+          from playwright.sync_api import sync_playwright
+          cookie = os.environ.get("ATOMGIT_COOKIE", "")
+          def mk_cookie_items(c):
+              items=[]
+              for item in c.split(";"):
+                  item=item.strip()
+                  if not item or "=" not in item: continue
+                  n,_,v=item.partition("=")
+                  items.append({"name":n.strip(),"value":v.strip(),"domain":".atomgit.com","path":"/","secure":True,"sameSite":"Lax"})
+              return items
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              ctx=browser.new_context(locale="zh-CN",timezone_id="Asia/Shanghai",user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+              ctx.add_cookies(mk_cookie_items(cookie))
+              page=ctx.new_page(); page.set_default_timeout(30000)
+              page.goto("https://atomgit.com/explore/recommend",wait_until="domcontentloaded",timeout=30000)
+              time.sleep(10)
+              # 项目卡片（DIV）数量与文本
+              cards=page.eval_on_selector_all("[class*=repo-card],[class*=card-container],[class*=project-card]",
+                  "els=>els.slice(0,10).map(e=>({cls:(e.className||'').toString().slice(0,50),txt:(e.innerText||'').trim().slice(0,40)}))")
+              # 尝试点第一个卡片
+              clicked_info={"tried":False}
+              try:
+                  first=page.locator("[class*=repo-card],[class*=card-container]").first
+                  if first.count()>0:
+                      before=page.url
+                      first.click(timeout=5000)
+                      page.wait_for_load_state("domcontentloaded",timeout=15000)
+                      time.sleep(3)
+                      clicked_info={"tried":True,"before":before,"after":page.url,"title":page.title()[:60]}
+              except Exception as e:
+                  clicked_info["error"]=str(e)[:120]
+              # 查任务59状态接口
+              page2=ctx.new_page()
+              status=page2.evaluate("""async () => {
+                  try {
+                      const r = await fetch('https://web-api.gitcode.com/uc/api/v1/task/target-task-name?taskName=daily-view-recommended&limit=5',{headers:{'Accept':'application/json'},credentials:'include'});
+                      return {status:r.status, body:(await r.text()).slice(0,200)};
+                  } catch(e){ return {error:String(e).slice(0,120)}; }
+              }""")
+              out={"cards":cards,"clicked":clicked_info,"task59_status":status}
+              print("DIAG3_RESULT:"+json.dumps(out,ensure_ascii=False))
+              browser.close()
+          PY
