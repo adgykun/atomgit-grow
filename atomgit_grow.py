@@ -270,6 +270,20 @@ def run(
             "unclaimed": unclaimed,
         }
 
+        # 每日查看热门/推荐项目（task 59，+10/天）：Playwright 真实浏览触发
+        # 服务端行为检测。失败/不可用只降级记录，不阻断签到主流程。
+        if str((env or os.environ).get("ATOMGIT_BROWSE", "1")).strip().lower() not in ("0", "false", "no"):
+            try:
+                from atomgit_browse import browse_recommended, BrowseUnavailable
+                browse_result = browse_recommended(cookie)
+                result["browse"] = browse_result
+            except BrowseUnavailable as exc:
+                result["browse"] = {"ok": False, "message": "unavailable: %s" % exc}
+            except Exception as exc:
+                result["browse"] = {"ok": False, "message": "error: %s" % exc}
+        else:
+            result["browse"] = {"ok": False, "message": "disabled by ATOMGIT_BROWSE"}
+
         new_cookie, refresh_error = refresh_token(session, cookie, base_url)
         if new_cookie:
             result["refreshed"] = True
