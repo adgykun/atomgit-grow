@@ -1,0 +1,139 @@
+name: atomgit-grow
+
+on:
+  schedule:
+    # GitHub 免费版 schedule 有 1~5 小时随机延迟，密集排期对抗：
+    # 每 4 小时一档覆盖全天，脚本幂等，重复跑只返回"已签到"。
+    #   UTC 00:30 / 04:30 / 08:30 / 12:30 / 16:30 / 20:30
+    #   对应北京 08:30 / 12:30 / 16:30 / 20:30 / 00:30 / 04:30
+    - cron: '30 0 * * *'
+    - cron: '30 4 * * *'
+    - cron: '30 8 * * *'
+    - cron: '30 12 * * *'
+    - cron: '30 16 * * *'
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+
+# 固定并发组 + 不取消：六档 cron 与手动触发不会重叠双跑
+concurrency:
+  group: atomgit-grow
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write  # 供续期后回写 ATOMGIT_COOKIE secret（gh secret set）
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: Asia/Shanghai
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check credentials
+        id: credentials
+        shell: bash
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        run: |
+          if [ -n "${ATOMGIT_COOKIE:-}" ] || [ -n "${ATOMGIT_COOKIE_FILE:-}" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=AtomGit Grow::No ATOMGIT_COOKIE configured; run skipped."
+          fi
+
+      - name: Run AtomGit grow
+        if: steps.credentials.outputs.available == 'true'
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python atomgit_grow.py | tee atomgit-report.jsonl
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -eq 2 ]; then
+            echo "::error title=AtomGit Grow::Login expired or cookie invalid; re-login and update ATOMGIT_COOKIE secret."
+          fi
+          exit "$rc"
+
+      - name: Write back refreshed cookie
+        if: always() && steps.credentials.outputs.available == 'true'
+        continue-on-error: true  # 回写失败只警告，不判 job 失败
+        shell: bash
+        run: |
+          # 续期成功后脚本输出 new_cookie（access+refresh 都轮换）。
+          # 写回仓库 secret 让登录态滚动续期；仅在确实拿到新 cookie
+          # 且与当前 secret 不同时回写。失败不阻断（cookie 本来还活着）。
+          if [ ! -f atomgit-report.jsonl ]; then
+            echo "no report; skip write-back"
+            exit 0
+          fi
+          new_cookie=$(python3 -c "
+          import json
+          try:
+              for line in open('atomgit-report.jsonl', encoding='utf-8'):
+                  line = line.strip()
+                  if not line:
+                      continue
+                  d = json.loads(line)
+                  if d.get('new_cookie'):
+                      print(d['new_cookie'])
+                      break
+          except Exception:
+              pass
+          ")
+          [ -z "$new_cookie" ] && { echo "no new_cookie; skip"; exit 0; }
+          if [ "$new_cookie" = "${ATOMGIT_COOKIE:-}" ]; then
+            echo "cookie unchanged; skip write-back"
+            exit 0
+          fi
+          if ! gh secret set ATOMGIT_COOKIE --body "$new_cookie"; then
+            echo "::warning title=AtomGit Grow::secret 回写失败（403？）——请确认 GH_PAT_WRITE 有效并含 repo 权限"
+            exit 0
+          fi
+          echo "refreshed cookie written back to repository secret"
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT_WRITE }}
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+
+      - name: Ping Healthchecks
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            URL="https://hc-ping.com/2bb2cade-fc78-44e6-b776-0a0872245d61"
+          else
+            URL="https://hc-ping.com/2bb2cade-fc78-44e6-b776-0a0872245d61/fail"
+          fi
+          curl -fsS -m 20 --retry 3 --retry-delay 5 "$URL" || echo "ping failed (non-fatal)"
+
+      - name: Upload report
+        if: always() && steps.credentials.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: atomgit-report-${{ github.run_id }}
+          path: atomgit-report.jsonl
+          if-no-files-found: warn
+          retention-days: 14
