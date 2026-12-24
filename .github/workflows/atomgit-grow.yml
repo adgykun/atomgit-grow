@@ -113,6 +113,18 @@ jobs:
           set -o pipefail
           python cann_study.py | tee -a atomgit-report.jsonl
 
+      - name: Run AtomCode monthly task (install/login/one chat)
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python atomcode_daily.py | tee -a atomgit-report.jsonl
+
       - name: Commit CANN study state
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true

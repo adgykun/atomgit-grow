@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""AtomGit 月度任务 month-use-atomcode（AtomCode 下载登录 + 一次对话）自动化。
+
+任务要求（官方指南）：安装 AtomCode CLI → login 完成登录 → 在 CLI 里任意一次对话交互
+→ 积分自动下发（月度任务，每月 1 号 00:00 重置）。
+
+实测链路（2026-12-24）：
+    install.sh 支持 ATOMCODE_PREFIX，免 sudo 装到用户目录；
+    `atomcode login` 打印 https://acs.atomgit.com/s/<id>，浏览器用 AtomGit 账号点 Authorize，
+    CLI 随即显示 Logged in as <user>；
+    对话用 headless 模式 `atomcode -p "…"`。
+
+脚本行为：先查任务状态——本月已领/待领就跳过（待领顺带领掉）；否则装 CLI → 登录 → 对话一次。
+环境变量：ATOMGIT_COOKIE(_FILE)、ATOMCODE_BIN（默认自动查找/安装）、ATOMCODE_PROMPT。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Mapping, Optional
+
+import atomgit_grow as grow
+from daily_tasks import claim_task, fetch_tasks, normalize_cookie
+
+TASK_NAME = "month-use-atomcode"
+INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
+DEFAULT_PROMPT = "reply with the single word: ok"
+LOGIN_URL_RE = re.compile(r"https://acs\.atomgit\.com/s/[A-Za-z0-9]+")
+
+
+def log(msg: str) -> None:
+    print("[atomcode] " + msg, file=sys.stderr, flush=True)
+
+
+def find_binary(explicit: Optional[str] = None) -> Optional[str]:
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    found = shutil.which("atomcode")
+    if found:
+        return found
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "atomcode")
+    return local if os.path.isfile(local) else None
+
+
+def install_binary() -> str:
+    prefix = os.path.join(os.path.expanduser("~"), ".local", "bin")
+    os.makedirs(prefix, exist_ok=True)
+    env = dict(os.environ, ATOMCODE_PREFIX=prefix)
+    log("installing CLI into %s" % prefix)
+    subprocess.run(
+        ["sh", "-c", "curl -fsSL %s | sh" % INSTALL_URL],
+        check=True, env=env, timeout=300,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    binary = os.path.join(prefix, "atomcode")
+    if not os.path.isfile(binary):
+        raise RuntimeError("install finished but binary missing")
+    return binary
+
+
+def is_logged_in(binary: str) -> bool:
+    try:
+        out = subprocess.run([binary, "status"], capture_output=True, text=True, timeout=40).stdout
+    except Exception:  # noqa: BLE001
+        return False
+    return "Logged in as" in (out or "")
+
+
+def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    proc = subprocess.Popen([binary, "login", "--no-telemetry"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    url = None
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        line = proc.stdout.readline() if proc.stdout else ""
+        if not line:
+            time.sleep(0.5)
+            continue
+        m = LOGIN_URL_RE.search(line)
+        if m:
+            url = m.group(0)
+            break
+    if not url:
+        proc.kill()
+        raise RuntimeError("login URL not printed")
+
+    cookies = []
+    for chunk in cookie.split(";"):
+        chunk = chunk.strip()
+        if chunk and "=" in chunk:
+            name, value = chunk.split("=", 1)
+            cookies.append({"name": name, "value": value, "domain": ".atomgit.com", "path": "/"})
+
+    authorized = False
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context(user_agent=grow.USER_AGENT, locale="zh-CN")
+        context.add_cookies(cookies)
+        page = context.new_page()
+        page.goto(url, wait_until="domcontentloaded")
+        page.wait_for_timeout(4000)
+        clicked = page.evaluate(
+            """() => {
+                const btn = [...document.querySelectorAll('button,a')]
+                    .find(el => /^(Authorize|授权|同意授权)$/.test((el.innerText || '').trim()));
+                if (!btn) return 'no-button';
+                btn.click();
+                return 'clicked';
+            }"""
+        )
+        page.wait_for_timeout(4000)
+        authorized = "success" in page.url() or "Successful" in (page.content() or "")
+        context.close()
+        browser.close()
+
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if is_logged_in(binary):
+            break
+        time.sleep(5)
+    logged = is_logged_in(binary)
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    return {"url": url, "button": clicked, "authorized": authorized, "logged_in": logged}
+
+
+def chat(binary: str, prompt: str, *, timeout_s: int = 180) -> dict[str, Any]:
+    started = time.time()
+    proc = subprocess.run([binary, "-p", prompt, "--no-telemetry", "--output-format", "text"],
+                          capture_output=True, text=True, timeout=timeout_s)
+    return {"rc": proc.returncode, "reply": (proc.stdout or "").strip()[:200],
+            "elapsed": int(time.time() - started)}
+
+
+def run(*, env: Optional[Mapping[str, str]] = None) -> int:
+    values = env if env is not None else os.environ
+    try:
+        cookie = normalize_cookie(grow.load_cookie(values))
+        base_url = grow.resolve_base_url(values)
+    except grow.ConfigError as exc:
+        grow.emit({"provider": grow.PROVIDER, "task": "atomcode", "result": "CONFIG_ERROR",
+                   "ok": False, "message": str(exc)})
+        return 2
+
+    import requests
+    session = requests.Session()
+    try:
+        tasks = fetch_tasks(session, cookie, base_url)
+    except Exception as exc:  # noqa: BLE001
+        grow.emit({"provider": grow.PROVIDER, "task": "atomcode", "result": "API_ERROR",
+                   "ok": False, "message": str(exc)[:200]})
+        return 1
+    finally:
+        session.close()
+
+    task = tasks.get(TASK_NAME)
+    report: dict[str, Any] = {"provider": grow.PROVIDER, "task": "atomcode"}
+    if task is None:
+        report.update({"result": "SKIP", "ok": True, "message": "task not in uncompleted list (claimed or absent)"})
+        grow.emit(report)
+        return 0
+    if task.get("status") == 0:  # 已完成待领
+        try:
+            session = requests.Session()
+            claim_task(session, cookie, base_url, int(task["task_id"]))
+            session.close()
+            report.update({"result": "CLAIMED", "ok": True, "score": task.get("score")})
+        except Exception as exc:  # noqa: BLE001
+            report.update({"result": "CLAIM_ERROR", "ok": False, "message": str(exc)[:160]})
+        grow.emit(report)
+        return 0 if report.get("ok") else 1
+
+    binary = find_binary(str(values.get("ATOMCODE_BIN") or "").strip() or None)
+    try:
+        if not binary:
+            binary = install_binary()
+        report["binary"] = binary
+        if not is_logged_in(binary):
+            report["login"] = login(binary, cookie)
+            if not report["login"].get("logged_in"):
+                report.update({"result": "LOGIN_FAILED", "ok": False})
+                grow.emit(report)
+                return 1
+        report["chat"] = chat(binary, str(values.get("ATOMCODE_PROMPT") or DEFAULT_PROMPT))
+        report.update({"result": "OK", "ok": report["chat"].get("rc") == 0})
+    except Exception as exc:  # noqa: BLE001
+        report.update({"result": "ERROR", "ok": False, "message": str(exc)[:200]})
+        grow.emit(report)
+        return 1
+    grow.emit(report)
+    return 0 if report.get("ok") else 1
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+    argparse.ArgumentParser(description="AtomAtome 月度任务：安装登录 + 一次对话").parse_args(argv)
+    return run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
