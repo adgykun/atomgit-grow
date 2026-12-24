@@ -56,6 +56,7 @@ jobs:
           fi
 
       - name: Run AtomGit grow
+        id: grow
         if: steps.credentials.outputs.available == 'true'
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
@@ -77,6 +78,7 @@ jobs:
           python -m playwright install --with-deps chromium
 
       - name: Run UI tasks (browser first, beacon fallback)
+        id: ui
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true
         env:
@@ -89,6 +91,7 @@ jobs:
           python ui_tasks.py | tee -a atomgit-report.jsonl
 
       - name: Run daily tasks (star / update project / claim)
+        id: daily
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true
         env:
@@ -100,6 +103,7 @@ jobs:
           python daily_tasks.py | tee -a atomgit-report.jsonl
 
       - name: Run CANN study section (Run All Cells)
+        id: cann
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true
         timeout-minutes: 60
@@ -114,6 +118,7 @@ jobs:
           python cann_study.py | tee -a atomgit-report.jsonl
 
       - name: Run AtomCode monthly task (install/login/one chat)
+        id: atomcode
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true
         timeout-minutes: 20
@@ -200,3 +205,51 @@ jobs:
           path: atomgit-report.jsonl
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Feishu alert on anomaly
+        if: always()
+        shell: bash
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          JOB_STATUS: ${{ job.status }}
+          OUTCOME_GROW: ${{ steps.grow.outcome }}
+          OUTCOME_UI: ${{ steps.ui.outcome }}
+          OUTCOME_DAILY: ${{ steps.daily.outcome }}
+          OUTCOME_CANN: ${{ steps.cann.outcome }}
+          OUTCOME_ATOMCODE: ${{ steps.atomcode.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -u
+          bad=""
+          add() { if [ -z "$bad" ]; then bad="$1"; else bad="$bad、$1"; fi; }
+          [ "$JOB_STATUS" != "success" ] && add "job=$JOB_STATUS"
+          [ "${OUTCOME_GROW:-}" = "failure" ] && add "签到/领奖"
+          [ "${OUTCOME_UI:-}" = "failure" ] && add "UI任务"
+          [ "${OUTCOME_DAILY:-}" = "failure" ] && add "每日任务"
+          [ "${OUTCOME_CANN:-}" = "failure" ] && add "CANN课程"
+          [ "${OUTCOME_ATOMCODE:-}" = "failure" ] && add "AtomCode"
+          if [ -z "$bad" ]; then echo "no anomaly"; exit 0; fi
+          if [ -z "${FEISHU_WEBHOOK:-}" ]; then echo "::warning title=Feishu::FEISHU_WEBHOOK not set"; exit 0; fi
+          fp=$(printf '%s' "$bad" | md5sum | cut -d' ' -f1)
+          now=$(date -u +%s)
+          if [ -f .alert-state.json ]; then
+            last_fp=$(python3 -c "import json;print(json.load(open('.alert-state.json')).get('fp',''))" 2>/dev/null || true)
+            last_at=$(python3 -c "import json;print(json.load(open('.alert-state.json')).get('at',0))" 2>/dev/null || true)
+            if [ "$last_fp" = "$fp" ] && [ -n "${last_at:-}" ] && [ $((now - last_at)) -lt 28800 ]; then
+              echo "same anomaly within 8h, skip alert"; exit 0
+            fi
+          fi
+          text=$(printf 'AtomGit Grow 异常｜%s\n失败项：%s\n状态：%s\n时间：%s\n%s' "$EVENT_NAME" "$bad" "$JOB_STATUS" "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')" "$RUN_URL")
+          payload=$(python3 -c "import json,sys;print(json.dumps({'msg_type':'text','content':{'text':sys.argv[1]}},ensure_ascii=False))" "$text")
+          resp=$(curl -sS -m 20 -H 'Content-Type: application/json' -d "$payload" "$FEISHU_WEBHOOK" || echo '{"code":-1}')
+          echo "feishu: $resp"
+          case "$resp" in
+            *'"code":0'*)
+              printf '{"fp":"%s","at":%s}' "$fp" "$now" > .alert-state.json
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add .alert-state.json && git commit -m "chore: alert state" && git push || echo "state push failed (non-fatal)"
+              ;;
+            *) echo "::warning title=Feishu::alert send failed" ;;
+          esac
