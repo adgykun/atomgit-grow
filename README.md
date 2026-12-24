@@ -1,11 +1,19 @@
 # AtomGit 成长中心每日签到自动化
 
 AtomGit（atomgit.com，原 GitCode）开发者成长中心是「登录即签到」：每天签到得积分，
-连续签到有额外奖励。本仓库自动完成每日可刷新的任务：**每日签到**、**每日 Star 一个项目**、**每日更新项目1次**、
-**领取已完成任务奖励**。
+连续签到有额外奖励。本仓库自动完成成长中心里**所有可刷新的、能脚本执行的任务**：
 
-> 只自动化签到与领奖。Star 鸿蒙案例 / 发文章 / 发布作品等「真实社区行为」任务
-> **不自动化**——需真实交互与创作，自动化等于刷分，易触发风控封号。
+| 任务 | 脚本 | 频率 |
+| --- | --- | --- |
+| 每日签到 + 登录态续期 | `atomgit_grow.py` | 每天 |
+| 每日 Star 一个项目、每日更新项目 1 次、自动领奖 | `daily_tasks.py` | 每天 |
+| 每日分享、每日查看推荐、每日访问 CANN 社区、AtomCode 月度访问、WebIDE 浏览 | `ui_tasks.py` | 每天 |
+| CANN 课程学习（Run All Cells，1 节/天） | `cann_study.py` | 每天 |
+| AtomCode 下载/登录/领取 + 一次对话 | `atomcode_daily.py` | 每天尝试 |
+
+> 不自动化的只有两类：**发布文章 / 发布课程**（要审核通过并达到阅读/学习人数）。
+> 其余任务均按平台真实接口与前端行为完成，脚本幂等，重复触发只跳过。
+> 自动化本身仍有风控风险，使用后果自负。
 
 ## 机制（2026-12-24 实测）
 
@@ -48,6 +56,21 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心是「登录即签到
 4. 平台按 scanFilePath 的 `.ipynb` 执行状态扫描结算，1 小时内到账。
 
 > 注意：重复打开已完成的同一节不奖励，脚本按日期轮换；单节时长不定，workflow 给这一步单独 60 分钟超时、job 120 分钟。
+
+### AtomCode（atomcode_daily.py）
+成长中心 `month-use-atomcode` 要求：装 CLI → `login` → 任意一次对话。脚本：
+
+1. 先查任务状态：待完成就走流程；已领则**每天仍尝试一次**（同日重复触发跳过，状态记在 `.atomcode-state.json` 并回写仓库）；
+2. 没装 CLI 就 `curl install.sh | sh`（`ATOMCODE_PREFIX` 免 sudo）；
+3. `atomcode login` 打印 `https://acs.atomgit.com/s/<id>`，Playwright 带 cookie 点 **Authorize**，CLI 随即 `Logged in as`；
+4. `atomcode -p "..."` 跑一次 headless 对话。
+
+> CodingPlan 是 **7 天一轮**：有效期内重复领取不会延长（实测仍显示 `3d / 7d remaining`），到期后第一次运行才会重新领取。
+> 30 天的 Lite / Pro 档位是**积分兑换**（Lite 2,990 分、Pro 4,990 分），不是免费；`Limited Time Free` 只是文案。
+
+### 定时任务
+workflow `atomgit-grow` 用 `cron: '0 */2 * * *'`（每 2 小时一档，共 12 档/天）对抗 GitHub 免费版 3~7 小时的随机延迟；
+每一步都先查状态，已完成/已跑过就跳过，全完成时整档空跑。
 
 ### 仍无法自动化的两项
 - 无（CANN 课程学习已由 `cann_study.py` 自动执行，见上节）
