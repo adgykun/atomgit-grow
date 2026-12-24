@@ -1,0 +1,59 @@
+name: cann-diag
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe CANN task status & points endpoints
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          cookie = os.environ.get("ATOMGIT_COOKIE", "")
+          def get(path, base="https://web-api.gitcode.com"):
+              req = urllib.request.Request(base + path, headers={
+                  "Cookie": cookie, "Accept": "application/json",
+                  "Referer": "https://atomgit.com/", "User-Agent": "Mozilla/5.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")[:200]
+              except Exception as e:
+                  return 0, str(e)[:150]
+          # 1. 未完成任务里 task 105 的真实状态
+          s, b = get("/uc/api/v1/task/v2/uncompleted?limit=100")
+          if s == 200:
+              d = json.loads(b)
+              for group in ("starter_task", "daily_task", "normal_task"):
+                  for t in (d.get(group) or []):
+                      if "cann" in (t.get("cn_name","").lower()) or "CANN" in (t.get("cn_name","")):
+                          print("TASK105: id=%s name=%s status=%s cur=%s/%s score=%s period=%s freq=%s" % (
+                              t.get("task_id"), t.get("cn_name"), t.get("status"),
+                              t.get("current_count"), t.get("need_count"), t.get("score"),
+                              t.get("period"), t.get("frequency")))
+          # 2. 积分明细接口变体探测
+          for p in ["/uc/api/v1/user/score", "/uc/api/v1/score", "/uc/api/v1/points",
+                    "/uc/api/v1/user/points", "/uc/api/v1/growth", "/uc/api/v1/user/growth",
+                    "/uc/api/v1/task/score", "/uc/api/v1/score/total", "/uc/api/v1/user/score/total",
+                    "/uc/api/v1/user/score/detail", "/uc/api/v1/score/list", "/uc/api/v1/score/log",
+                    "/uc/api/v1/task/points", "/uc/api/v1/user/task/points"]:
+              s2, b2 = get(p)
+              if s2 == 200 and b2 and b2 not in ("[]", "{}", "null"):
+                  print("POINT_OK[%s]: %s" % (p, b2[:150].replace("\n"," ")))
+          # 3. 成长中心页面 HTML 里的接口线索
+          req = urllib.request.Request("https://atomgit.com/user_growth", headers={"Cookie": cookie, "User-Agent": "Mozilla/5.0"})
+          try:
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  html = r.read().decode("utf-8", "replace")
+              import re
+              apis = set(re.findall(r'/uc/api/[a-z0-9/_?%=-]+', html))
+              print("GROWTH_PAGE_APIS:", sorted(apis)[:10] if apis else "none")
+          except Exception as e:
+              print("GROWTH_PAGE_ERR:", str(e)[:100])
+          PY
