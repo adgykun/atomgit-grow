@@ -29,6 +29,8 @@ import atomgit_grow as grow
 from daily_tasks import claim_task, fetch_tasks, normalize_cookie
 
 TASK_NAME = "month-use-atomcode"
+CODINGPLAN_URL = "https://atomgit.com/?tn=atomcode-coding-plan"
+REMAIN_RE = re.compile(r"Remaining\s*\n?\s*(\d+)\s*/\s*7\s*days")
 INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
 DEFAULT_PROMPT = "reply with the single word: ok"
 LOGIN_URL_RE = re.compile(r"https://acs\.atomgit\.com/s/[A-Za-z0-9]+")
@@ -166,10 +168,16 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     task = tasks.get(TASK_NAME)
     report: dict[str, Any] = {"provider": grow.PROVIDER, "task": "atomcode"}
     if task is None:
-        report.update({"result": "SKIP", "ok": True, "message": "task not in uncompleted list (claimed or absent)"})
-        grow.emit(report)
-        return 0
-    if task.get("status") == 0:  # 已完成待领
+        # 成长任务已领：改看 CodingPlan Lite 的 7 天周期，到期才重新领取
+        remain = codingplan_remaining(cookie)
+        report["codingplan_remaining"] = remain
+        if remain is None or remain > 0:
+            report.update({"result": "SKIP", "ok": True,
+                           "message": "codingplan active, remaining=%s/7d" % remain})
+            grow.emit(report)
+            return 0
+        report["weekly_reclaim"] = True
+    if task is not None and task.get("status") == 0:  # 已完成待领
         try:
             session = requests.Session()
             claim_task(session, cookie, base_url, int(task["task_id"]))
