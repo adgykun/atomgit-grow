@@ -185,6 +185,43 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT_WRITE }}
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
 
+      - name: Sync cookie to atomcode-chat
+        if: always() && steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT_WRITE }}
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+        run: |
+          # 把（可能已续期的）cookie 同步给 atomcode-chat 仓库，那边不再手工维护登录态
+          cookie="${ATOMGIT_COOKIE:-}"
+          if [ -f atomgit-report.jsonl ]; then
+            nc=$(python3 -c "
+          import json
+          try:
+              for line in open('atomgit-report.jsonl', encoding='utf-8'):
+                  line = line.strip()
+                  if not line:
+                      continue
+                  d = json.loads(line)
+                  if d.get('new_cookie'):
+                      print(d['new_cookie'])
+                      break
+          except Exception:
+              pass
+          ")
+            [ -n "$nc" ] && cookie="$nc"
+          fi
+          if [ -z "$cookie" ]; then
+            echo "no cookie; skip sync"
+            exit 0
+          fi
+          if gh secret set ATOMGIT_COOKIE --repo adgykun/atomcode-chat --body "$cookie"; then
+            echo "cookie synced to adgykun/atomcode-chat"
+          else
+            echo "::warning title=Atomcode Chat::cookie sync failed（确认 GH_PAT_WRITE 可写其它仓库 secret）"
+          fi
+
       - name: Ping Healthchecks
         if: always()
         continue-on-error: true
