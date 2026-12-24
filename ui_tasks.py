@@ -27,6 +27,8 @@ WEB_API = "https://web-api.atomgit.com"
 INVITE_URL = "https://atomgit.com/setting/points?type=invite"
 RECOMMEND_URL = "https://atomgit.com/?p=seo"
 CANN_URL = "https://atomgit.com/cann"
+ATOMCODE_URL = "https://atomcode.atomgit.com/?source_module=growth_center"
+PROJECT_URL = "https://atomgit.com/adgykun/wzry-lab"  # WebIDE 任务用的自有项目
 
 SHARE_BEACON = ("%s/api/v1/report?event_id=page_click" % WEB_API,
                 {"button_name": "常规邀请_复制邀请链接_PC"})
@@ -175,6 +177,26 @@ def browser_tasks(cookie: str, timeout_ms: int = 30000) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             result["cann_error"] = str(exc)[:180]
 
+        # 4) 每月：AtomCode 访问（month-use-atomcode，+20）
+        try:
+            page.goto(ATOMCODE_URL, wait_until="domcontentloaded")
+            page.wait_for_timeout(6000)
+            result["atomcode"] = True
+        except Exception as exc:  # noqa: BLE001
+            result["atomcode_error"] = str(exc)[:180]
+
+        # 5) WebIDE 浏览（web-ide-browse，+5）：会拉起 IDE 会话，默认关闭
+        if str(os.environ.get("ATOMGIT_WEBIDE") or "").strip() == "1":
+            try:
+                page.goto(PROJECT_URL, wait_until="domcontentloaded")
+                page.wait_for_timeout(3000)
+                clear_guide()
+                page.get_by_text(re.compile(r"^IDE$|WebIDE", re.I)).first.click()
+                page.wait_for_timeout(10000)
+                result["webide"] = True
+            except Exception as exc:  # noqa: BLE001
+                result["webide_error"] = str(exc)[:180]
+
         context.close()
         browser.close()
     return result
@@ -209,7 +231,10 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
         "daily-invite-share": "share",
         "daily-view-recommended": "view",
         "CANN_COMMUNITY_VISIT": "cann",
+        "month-use-atomcode": "atomcode",
     }
+    if str((os.environ.get("ATOMGIT_WEBIDE") or "")).strip() == "1":
+        targets["web-ide-browse"] = "webide"
     todo = [key for task, key in targets.items() if status.get(task, 2) == 2]
     if str((env or {}).get("ATOMGIT_FORCE_UI", "") or "").strip() == "1":
         todo = list(targets.values())  # 手动重跑 / 自测用，忽略任务已完成状态
@@ -233,6 +258,7 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
 
     # 逐项判定，浏览器没成功就走埋点重放
     ok_share = bool(browser_result.get("share"))
+    ok_atomcode = bool(browser_result.get("atomcode"))
     ok_view = bool(browser_result.get("view"))
     ok_cann = bool(browser_result.get("cann"))
 
@@ -254,6 +280,9 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     if "view" in todo and ok_view:
         report["method"].setdefault("view", "browser")
 
+    if "atomcode" in todo:
+        report["method"]["atomcode"] = "browser" if ok_atomcode else "failed"
+
     if "cann" in todo:
         if ok_cann:
             report["method"]["cann"] = "browser"
@@ -261,7 +290,8 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
             report["method"]["cann"] = "unavailable"  # 只有真实浏览才能计数
 
     grow.emit(report)
-    return 0 if all(report["method"].get(k) in ("browser", "replay") for k in todo if k != "cann") else 1
+    return 0 if all(report["method"].get(k) in ("browser", "replay")
+                    for k in todo if k not in ("cann", "atomcode", "webide")) else 1
 
 
 def main(argv: Optional[list[str]] = None) -> int:
