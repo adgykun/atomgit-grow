@@ -8,39 +8,51 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Probe points shop items
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          python -m pip install playwright
+          python -m playwright install chromium --with-deps
+      - name: Scrape points shop page
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
         run: |
           python3 - <<'PY'
-          import os, json, urllib.request
+          import os, time, json
+          from playwright.sync_api import sync_playwright
           cookie = os.environ.get("ATOMGIT_COOKIE", "")
-          EXTRA = {"X-Platform":"web","X-App-Version":"0","X-App-Channel":"gitcode-fe","X-Device-Type":"pc","X-Device-ID":"unknown","X-Network-Type":"4g","X-OS-Version":"Windows 10"}
-          def get(path):
-              h = {"Cookie": cookie, "Accept": "application/json", "Referer": "https://atomgit.com/setting/points", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36"}
-              h.update(EXTRA)
-              req = urllib.request.Request("https://web-api.gitcode.com" + path, headers=h)
-              try:
-                  with urllib.request.urlopen(req, timeout=20) as r:
-                      return r.status, r.read().decode("utf-8", "replace")
-              except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "replace")[:200]
-              except Exception as e:
-                  return 0, str(e)[:120]
-          # 积分商城商品接口探测
-          cands = ["/uc/api/v1/points/shop", "/uc/api/v1/points/goods", "/uc/api/v1/shop/items",
-                    "/uc/api/v1/points/items", "/uc/api/v1/points/exchange/list", "/uc/api/v1/exchange/goods",
-                    "/uc/api/v1/points/mall", "/uc/api/v1/goods/list", "/uc/api/v1/shop/list",
-                    "/api/v1/points/shop", "/api/v1/points/goods", "/api/v1/shop/items",
-                    "/uc/api/v1/points/shop/list", "/uc/api/v1/points/shop/goods",
-                    "/uc/api/v1/user/points/shop", "/uc/api/v1/points/product/list"]
-          for p in cands:
-              s, b = get(p)
-              if s == 200 and b and b.strip() not in ("[]","{}","null",""):
-                  print("SHOP_OK[%s]: %s" % (p, b[:400].replace("\n"," ")))
-          # 我的积分余额
-          for p in ["/uc/api/v1/points/balance", "/uc/api/v1/user/points/balance", "/uc/api/v1/points/my", "/uc/api/v1/user/points"]:
-              s, b = get(p)
-              if s == 200 and b and b.strip() not in ("[]","{}","null",""):
-                  print("BALANCE[%s]: %s" % (p, b[:200].replace("\n"," ")))
+          def mk_items(c):
+              items=[]
+              for item in c.split(";"):
+                  item=item.strip()
+                  if not item or "=" not in item: continue
+                  n,_,v=item.partition("=")
+                  items.append({"name":n.strip(),"value":v.strip(),"domain":".atomgit.com","path":"/","secure":True,"sameSite":"Lax"})
+              return items
+          shop_calls=[]
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              ctx=browser.new_context(locale="zh-CN",timezone_id="Asia/Shanghai",user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+              ctx.add_cookies(mk_items(cookie))
+              page=ctx.new_page(); page.set_default_timeout(30000)
+              def on_resp(resp):
+                  u=resp.url
+                  if any(k in u for k in ("shop","points","goods","exchange","mall","item","product","prize","reward")) and resp.request.resource_type in ("xhr","fetch"):
+                      try:
+                          body=resp.text()[:500]
+                      except Exception:
+                          body=""
+                      shop_calls.append({"url":u[:130],"status":resp.status,"body":body})
+              page.on("response", on_resp)
+              page.goto("https://atomgit.com/setting/points?type=shop&task=cann", wait_until="domcontentloaded", timeout=30000)
+              time.sleep(8)
+              # 页面可见文本里的商品/积分信息
+              txt=page.inner_text("body")[:1500]
+              print("PAGE_TEXT_START>>>")
+              print(txt)
+              print("<<<PAGE_TEXT_END")
+              print("SHOP_API_CALLS:", json.dumps(shop_calls[:10], ensure_ascii=False)[:1200])
+              browser.close()
           PY
