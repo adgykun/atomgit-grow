@@ -2,16 +2,9 @@ name: atomgit-grow
 
 on:
   schedule:
-    # GitHub 免费版 schedule 有 1~5 小时随机延迟，密集排期对抗：
-    # 每 4 小时一档覆盖全天，脚本幂等，重复跑只返回"已签到"。
-    #   UTC 00:30 / 04:30 / 08:30 / 12:30 / 16:30 / 20:30
-    #   对应北京 08:30 / 12:30 / 16:30 / 20:30 / 00:30 / 04:30
-    - cron: '30 0 * * *'
-    - cron: '30 4 * * *'
-    - cron: '30 8 * * *'
-    - cron: '30 12 * * *'
-    - cron: '30 16 * * *'
-    - cron: '30 20 * * *'
+    # GitHub 免费版 schedule 会随机延迟 3~7 小时；用 2 小时一档的密集排期对抗，
+    # 每档脚本都先查任务状态，已完成/已跑过的直接跳过，全完成就是空跑一次。
+    - cron: '0 */2 * * *'
   workflow_dispatch:
 
 # 固定并发组 + 不取消：六档 cron 与手动触发不会重叠双跑
@@ -20,13 +13,13 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   actions: write  # 供续期后回写 ATOMGIT_COOKIE secret（gh secret set）
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     env:
       TZ: Asia/Shanghai
       PYTHONUTF8: "1"
@@ -76,6 +69,63 @@ jobs:
             echo "::error title=AtomGit Grow::Login expired or cookie invalid; re-login and update ATOMGIT_COOKIE secret."
           fi
           exit "$rc"
+
+      - name: Install Playwright Chromium
+        if: steps.credentials.outputs.available == 'true'
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Run UI tasks (browser first, beacon fallback)
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python ui_tasks.py | tee -a atomgit-report.jsonl
+
+      - name: Run daily tasks (star / update project / claim)
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python daily_tasks.py | tee -a atomgit-report.jsonl
+
+      - name: Run CANN study section (Run All Cells)
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+          ATOMGIT_USERNAME: ${{ secrets.ATOMGIT_USERNAME }}
+          CANN_MAX_MINUTES: "45"
+        shell: bash
+        run: |
+          set -o pipefail
+          python cann_study.py | tee -a atomgit-report.jsonl
+
+      - name: Commit CANN study state
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [ -f .cann-state.json ] && ! git diff --quiet -- .cann-state.json; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .cann-state.json
+            git commit -m "chore: update cann study state"
+            git push
+          else
+            echo "state unchanged"
+          fi
 
       - name: Write back refreshed cookie
         if: always() && steps.credentials.outputs.available == 'true'

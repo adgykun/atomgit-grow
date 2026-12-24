@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""AtomGit 成长中心「每日刷新」任务：每日 Star / 每日更新项目 / 领取奖励。
+
+与 atomgit_grow.py 配套使用：后者负责签到 + 登录态续期，本脚本补上其余可自动化的
+每日任务，并在最后把「已完成待领取」的任务统一领掉。
+
+实测（2026-12-24）：
+    每日任务完成由平台事件统计，其中三类可以由接口直接触发：
+      POST /api/v2/projects/{id}/star                  → daily-star-project
+      POST /api/v2/projects/{id}/repository/files       → daily-update-project
+    领奖：POST /uc/api/v1/task/{task_id}/points
+
+不做的两项（前端点击事件，接口不计分，需人工 1 次点击）：
+    每日分享（成长中心 → 邀请好友 → 复制邀请链接）
+    每日查看热门/推荐（/?p=seo 推荐模块点项目标题）
+
+凭据：沿用 atomgit_grow.py 的 ATOMGIT_COOKIE / ATOMGIT_COOKIE_FILE，绝不打印。
+输出：一行 JSON（eat 进 atomgit-report.jsonl 供 CI 汇总）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping, Optional
+
+import atomgit_grow as grow
+
+UNCOMPLETED_PATH = "/uc/api/v1/task/v2/uncompleted"
+CLAIM_PATH = "/uc/api/v1/task/%d/points"
+STAR_PATH = "/api/v2/projects/%d/star"
+MY_PROJECTS_PATH = "/api/v2/projects/user/projects"
+COMMIT_PATH = "/api/v2/projects/%d/repository/files"
+HOT_PROJECTS_PATH = "/api/v2/projects"
+
+STATUS_DONE_UNCLAIMED = 0
+STATUS_CLAIMED = 1
+STATUS_TODO = 2
+
+DAILY_STAR = "daily-star-project"
+DAILY_UPDATE = "daily-update-project"
+
+EXTRA_HEADERS = {
+    "X-Platform": "web",
+    "X-App-Version": "0",
+    "X-App-Channel": "gitcode-fe",
+    "X-Device-Type": "pc",
+    "X-Device-ID": "unknown",
+    "X-Network-Type": "4g",
+    "X-OS-Version": "Windows 10",
+}
+
+
+def normalize_cookie(raw: str) -> str:
+    """Netscape cookie 文件 / Cookie 串都接受，统一转成 name=value; ... 形式。"""
+    text = raw.strip()
+    if "\t" in text and "GITCODE_ACCESS_TOKEN=" not in text:
+        pairs = []
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) >= 7:
+                pairs.append("%s=%s" % (fields[5], fields[6]))
+        return "; ".join(pairs)
+    return text
+
+
+def _headers(cookie: str, *, post: bool = False) -> dict[str, str]:
+    headers = dict(grow._headers(cookie, "", post=post))
+    headers.update(EXTRA_HEADERS)
+    return headers
+
+
+def _call(session, cookie: str, method: str, url: str, *,
+          params: Optional[Mapping[str, Any]] = None,
+          body: Optional[Mapping[str, Any]] = None) -> Any:
+    payload, _ = grow._request(
+        session, method, url,
+        headers=_headers(cookie, post=method.upper() != "GET"),
+        params=params, json_body=body,
+    )
+    return payload
+
+
+def fetch_tasks(session, cookie: str, base_url: str) -> dict[str, dict[str, Any]]:
+    payload = _call(session, cookie, "GET", base_url + UNCOMPLETED_PATH,
+                    params={"limit": 100})
+    tasks: dict[str, dict[str, Any]] = {}
+    for group in ("starter_task", "daily_task", "normal_task"):
+        for task in (payload.get(group) or []) if isinstance(payload, dict) else []:
+            name = task.get("name")
+            if name and name not in tasks:
+                tasks[name] = task
+    return tasks
+
+
+def claim_task(session, cookie: str, base_url: str, task_id: int) -> Any:
+    return _call(session, cookie, "POST", base_url + CLAIM_PATH % task_id)
+
+
+def star_hot_project(session, cookie: str, base_url: str) -> str:
+    listing = _call(session, cookie, "GET", base_url + HOT_PROJECTS_PATH,
+                    params={"page": 1, "per_page": 5, "order_by": "star_count"})
+    items = (listing or {}).get("content") or []
+    if not items:
+        raise grow.APIError("NO_PROJECT", "hot project list is empty")
+    target = items[0]
+    _call(session, cookie, "POST", base_url + STAR_PATH % int(target["id"]), body={})
+    return str(target.get("name_with_namespace") or target.get("name") or target["id"])
+
+
+def commit_daily_update(session, cookie: str, base_url: str) -> str:
+    mine = _call(session, cookie, "GET", base_url + MY_PROJECTS_PATH,
+                 params={"page": 1, "per_page": 1})
+    repos = (mine or {}).get("content") or []
+    if not repos:
+        raise grow.APIError("NO_REPO", "no repository owned by this account")
+    repo = repos[0]
+    stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    _call(session, cookie, "POST", base_url + COMMIT_PATH % int(repo["id"]), body={
+        "file_path": "daily-update.md",
+        "branch": repo.get("default_branch") or "main",
+        "commit_message": "chore: daily update " + stamp,
+        "content": "daily update %s\n" % stamp,
+    })
+    return str(repo.get("name_with_namespace") or repo.get("name") or repo["id"])
+
+
+def run(*, env: Optional[Mapping[str, str]] = None) -> int:
+    try:
+        cookie = normalize_cookie(grow.load_cookie(env))
+        base_url = grow.resolve_base_url(env)
+    except grow.ConfigError as exc:
+        grow.emit({"provider": grow.PROVIDER, "result": "CONFIG_ERROR", "ok": False, "message": str(exc)})
+        return 2
+
+    session = grow.make_session()
+    report: dict[str, Any] = {"provider": grow.PROVIDER, "result": "OK", "ok": True}
+    try:
+        try:
+            tasks = fetch_tasks(session, cookie, base_url)
+        except grow.APIError as exc:
+            grow.emit({"provider": grow.PROVIDER, "result": exc.result, "ok": False,
+                       "message": exc.message, "http_status": exc.http_status})
+            return 2 if exc.result == "AUTH_EXPIRED" else 1
+
+        actions: dict[str, Any] = {"skipped": []}
+
+        if tasks.get(DAILY_STAR, {}).get("status") == STATUS_TODO:
+            try:
+                actions["star"] = star_hot_project(session, cookie, base_url)
+            except grow.APIError as exc:
+                actions["star_error"] = exc.message
+        else:
+            actions["skipped"].append(DAILY_STAR)
+
+        if tasks.get(DAILY_UPDATE, {}).get("status") == STATUS_TODO:
+            try:
+                actions["commit"] = commit_daily_update(session, cookie, base_url)
+            except grow.APIError as exc:
+                actions["commit_error"] = exc.message
+        else:
+            actions["skipped"].append(DAILY_UPDATE)
+
+        report["daily"] = actions
+
+        claimed, claim_errors = [], []
+        for name, task in tasks.items():
+            if task.get("status") != STATUS_DONE_UNCLAIMED:
+                continue
+            try:
+                claim_task(session, cookie, base_url, int(task["task_id"]))
+                claimed.append({"task": name, "score": task.get("score")})
+            except grow.APIError as exc:
+                claim_errors.append({"task": name, "error": exc.message})
+        report["claimed"] = claimed
+        if claim_errors:
+            report["claim_errors"] = claim_errors
+
+        grow.emit(report)
+        return 0
+    finally:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+    argparse.ArgumentParser(description="AtomGit 每日 Star / 更新项目 / 领奖").parse_args(argv)
+    return run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
