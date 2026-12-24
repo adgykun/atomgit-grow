@@ -130,10 +130,10 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          if [ -f .cann-state.json ] && ! git diff --quiet -- .cann-state.json; then
+          if { [ -f .cann-state.json ] && ! git diff --quiet -- .cann-state.json; } || { [ -f .atomcode-state.json ] && ! git diff --quiet -- .atomcode-state.json; }; then
             git config user.name  "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .cann-state.json
+            git add .cann-state.json .atomcode-state.json 2>/dev/null || true
             git commit -m "chore: update cann study state"
             git push
           else

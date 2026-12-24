@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 import atomgit_grow as grow
@@ -33,6 +34,7 @@ CODINGPLAN_URL = "https://atomgit.com/?tn=atomcode-coding-plan"
 REMAIN_RE = re.compile(r"Remaining\s*\n?\s*(\d+)\s*/\s*7\s*days")
 INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
 DEFAULT_PROMPT = "reply with the single word: ok"
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".atomcode-state.json")
 LOGIN_URL_RE = re.compile(r"https://acs\.atomgit\.com/s/[A-Za-z0-9]+")
 
 
@@ -168,15 +170,16 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     task = tasks.get(TASK_NAME)
     report: dict[str, Any] = {"provider": grow.PROVIDER, "task": "atomcode"}
     if task is None:
-        # 成长任务已领：改看 CodingPlan Lite 的 7 天周期，到期才重新领取
+        # 成长任务已领：CodingPlan 是 7 天窗口，但按天尝试一次，避免漏窗口
+        state = load_state()
         remain = codingplan_remaining(cookie)
         report["codingplan_remaining"] = remain
-        if remain is None or remain > 0:
+        if state.get("last_attempt") == today_tag():
             report.update({"result": "SKIP", "ok": True,
-                           "message": "codingplan active, remaining=%s/7d" % remain})
+                           "message": "already attempted today, remaining=%s/7d" % remain})
             grow.emit(report)
             return 0
-        report["weekly_reclaim"] = True
+        report["daily_attempt"] = True
     if task is not None and task.get("status") == 0:  # 已完成待领
         try:
             session = requests.Session()
@@ -200,6 +203,7 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
                 grow.emit(report)
                 return 1
         report["chat"] = chat(binary, str(values.get("ATOMCODE_PROMPT") or DEFAULT_PROMPT))
+        save_state({"last_attempt": today_tag(), "last_chat": report["chat"].get("rc")})
         report.update({"result": "OK", "ok": report["chat"].get("rc") == 0})
     except Exception as exc:  # noqa: BLE001
         report.update({"result": "ERROR", "ok": False, "message": str(exc)[:200]})
