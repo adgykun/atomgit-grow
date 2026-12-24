@@ -146,6 +146,50 @@ def chat(binary: str, prompt: str, *, timeout_s: int = 180) -> dict[str, Any]:
             "elapsed": int(time.time() - started)}
 
 
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_state(state: dict) -> None:
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1, sort_keys=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def today_tag() -> str:
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+
+
+def codingplan_remaining(cookie: str) -> Optional[int]:
+    """读 CodingPlan 剩余天数（7 天一轮）；页面拿不到就返回 None。"""
+    from playwright.sync_api import sync_playwright
+
+    cookies = []
+    for chunk in cookie.split(";"):
+        chunk = chunk.strip()
+        if chunk and "=" in chunk:
+            name, value = chunk.split("=", 1)
+            cookies.append({"name": name, "value": value, "domain": ".atomgit.com", "path": "/"})
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context(user_agent=grow.USER_AGENT, locale="en-US")
+        context.add_cookies(cookies)
+        page = context.new_page()
+        page.goto(CODINGPLAN_URL, wait_until="domcontentloaded")
+        page.wait_for_timeout(5000)
+        text = page.evaluate("() => document.body.innerText")
+        context.close()
+        browser.close()
+    match = REMAIN_RE.search(text or "")
+    return int(match.group(1)) if match else None
+
+
 def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     values = env if env is not None else os.environ
     try:
