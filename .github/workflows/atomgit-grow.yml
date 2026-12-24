@@ -7,7 +7,7 @@ on:
     - cron: '0 */2 * * *'
   workflow_dispatch:
 
-# 固定并发组 + 不取消：六档 cron 与手动触发不会重叠双跑
+# 固定并发组 + 不取消：十二档 cron 与手动触发不会重叠双跑
 concurrency:
   group: atomgit-grow
   cancel-in-progress: false
