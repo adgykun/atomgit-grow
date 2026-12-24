@@ -1,0 +1,46 @@
+name: shop-diag
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe points shop items
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          cookie = os.environ.get("ATOMGIT_COOKIE", "")
+          EXTRA = {"X-Platform":"web","X-App-Version":"0","X-App-Channel":"gitcode-fe","X-Device-Type":"pc","X-Device-ID":"unknown","X-Network-Type":"4g","X-OS-Version":"Windows 10"}
+          def get(path):
+              h = {"Cookie": cookie, "Accept": "application/json", "Referer": "https://atomgit.com/setting/points", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36"}
+              h.update(EXTRA)
+              req = urllib.request.Request("https://web-api.gitcode.com" + path, headers=h)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")[:200]
+              except Exception as e:
+                  return 0, str(e)[:120]
+          # 积分商城商品接口探测
+          cands = ["/uc/api/v1/points/shop", "/uc/api/v1/points/goods", "/uc/api/v1/shop/items",
+                    "/uc/api/v1/points/items", "/uc/api/v1/points/exchange/list", "/uc/api/v1/exchange/goods",
+                    "/uc/api/v1/points/mall", "/uc/api/v1/goods/list", "/uc/api/v1/shop/list",
+                    "/api/v1/points/shop", "/api/v1/points/goods", "/api/v1/shop/items",
+                    "/uc/api/v1/points/shop/list", "/uc/api/v1/points/shop/goods",
+                    "/uc/api/v1/user/points/shop", "/uc/api/v1/points/product/list"]
+          for p in cands:
+              s, b = get(p)
+              if s == 200 and b and b.strip() not in ("[]","{}","null",""):
+                  print("SHOP_OK[%s]: %s" % (p, b[:400].replace("\n"," ")))
+          # 我的积分余额
+          for p in ["/uc/api/v1/points/balance", "/uc/api/v1/user/points/balance", "/uc/api/v1/points/my", "/uc/api/v1/user/points"]:
+              s, b = get(p)
+              if s == 200 and b and b.strip() not in ("[]","{}","null",""):
+                  print("BALANCE[%s]: %s" % (p, b[:200].replace("\n"," ")))
+          PY
