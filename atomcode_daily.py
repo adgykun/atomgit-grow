@@ -121,7 +121,7 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
             }"""
         )
         page.wait_for_timeout(4000)
-        authorized = "success" in page.url() or "Successful" in (page.content() or "")
+        authorized = "success" in page.url or "Successful" in (page.content() or "")
         context.close()
         browser.close()
 
