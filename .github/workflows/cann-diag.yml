@@ -1,0 +1,61 @@
+name: cann-diag
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe points endpoints + task 105 claim
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          cookie = os.environ.get("ATOMGIT_COOKIE", "")
+          EXTRA = {"X-Platform":"web","X-App-Version":"0","X-App-Channel":"gitcode-fe","X-Device-Type":"pc","X-Device-ID":"unknown","X-Network-Type":"4g","X-OS-Version":"Windows 10"}
+          def get(path, base="https://web-api.gitcode.com"):
+              h = {"Cookie": cookie, "Accept": "application/json", "Referer": "https://atomgit.com/", "User-Agent": "Mozilla/5.0"}
+              h.update(EXTRA)
+              req = urllib.request.Request(base + path, headers=h)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")[:150]
+              except Exception as e:
+                  return 0, str(e)[:120]
+          # 1. 积分/成长值明细接口大探测
+          cands = []
+          for pre in ["/uc/api/v1", "/api/v1", "/api/v2"]:
+              for name in ["score", "points", "growth", "reward", "user/score", "user/points", "user/growth",
+                           "score/detail", "score/list", "score/records", "score/history", "score/log",
+                           "points/detail", "points/list", "points/records", "growth/detail", "growth/list",
+                           "user/score/detail", "user/score/list", "user/points/detail", "task/score",
+                           "task/points", "user/task/score", "user/task/points", "score/total", "points/total",
+                           "growth/total", "user/score/total", "user/points/total"]:
+                  cands.append(pre + "/" + name)
+          ok = []
+          for p in cands:
+              s, b = get(p)
+              if s == 200 and b and b.strip() not in ("[]", "{}", "null", ""):
+                  ok.append((p, b[:120].replace("\n", " ")))
+          print("POINTS_ENDPOINTS_OK:", len(ok))
+          for p, b in ok[:12]:
+              print("  OK[%s]: %s" % (p, b))
+          # 2. 任务105 当前状态（再确认一次）
+          s, b = get("/uc/api/v1/task/v2/uncompleted?limit=100")
+          if s == 200:
+              d = json.loads(b)
+              for group in ("starter_task", "daily_task", "normal_task"):
+                  for t in (d.get(group) or []):
+                      if t.get("task_id") == 105:
+                          print("TASK105: status=%s cur=%s/%s score=%s period=%s freq=%s name=%s" % (
+                              t.get("status"), t.get("current_count"), t.get("need_count"),
+                              t.get("score"), t.get("period"), t.get("frequency"), t.get("cn_name")))
+          # 3. 尝试领 task 105（POST /uc/api/v1/task/105/points），看返回
+          s3, b3 = get("/uc/api/v1/task/105/points")  # GET 探测（POST 会 405，但能看接口存在性）
+          print("CLAIM_105_GET: HTTP %d %s" % (s3, b3[:120].replace("\n", " ")))
+          PY
