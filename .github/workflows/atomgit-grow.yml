@@ -102,21 +102,6 @@ jobs:
           set -o pipefail
           python daily_tasks.py | tee -a atomgit-report.jsonl
 
-      - name: Run CANN study section (Run All Cells)
-        id: cann
-        if: steps.credentials.outputs.available == 'true'
-        continue-on-error: true
-        timeout-minutes: 60
-        env:
-          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
-          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
-          ATOMGIT_USERNAME: ${{ secrets.ATOMGIT_USERNAME }}
-          CANN_MAX_MINUTES: "45"
-        shell: bash
-        run: |
-          set -o pipefail
-          python cann_study.py | tee -a atomgit-report.jsonl
-
       - name: Run AtomCode monthly task (install/login/one chat)
         id: atomcode
         if: steps.credentials.outputs.available == 'true'
@@ -130,16 +115,16 @@ jobs:
           set -o pipefail
           python atomcode_daily.py | tee -a atomgit-report.jsonl
 
-      - name: Commit CANN study state
+      - name: Commit AtomCode state
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true
         shell: bash
         run: |
-          if { [ -f .cann-state.json ] && ! git diff --quiet -- .cann-state.json; } || { [ -f .atomcode-state.json ] && ! git diff --quiet -- .atomcode-state.json; }; then
+          if [ -f .atomcode-state.json ] && ! git diff --quiet -- .atomcode-state.json; then
             git config user.name  "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .cann-state.json .atomcode-state.json 2>/dev/null || true
-            git commit -m "chore: update cann study state"
+            git add .atomcode-state.json 2>/dev/null || true
+            git commit -m "chore: update atomcode state"
             git push
           else
             echo "state unchanged"
@@ -252,7 +237,6 @@ jobs:
           OUTCOME_GROW: ${{ steps.grow.outcome }}
           OUTCOME_UI: ${{ steps.ui.outcome }}
           OUTCOME_DAILY: ${{ steps.daily.outcome }}
-          OUTCOME_CANN: ${{ steps.cann.outcome }}
           OUTCOME_ATOMCODE: ${{ steps.atomcode.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EVENT_NAME: ${{ github.event_name }}
@@ -264,7 +248,6 @@ jobs:
           [ "${OUTCOME_GROW:-}" = "failure" ] && add "签到/领奖"
           [ "${OUTCOME_UI:-}" = "failure" ] && add "UI任务"
           [ "${OUTCOME_DAILY:-}" = "failure" ] && add "每日任务"
-          [ "${OUTCOME_CANN:-}" = "failure" ] && add "CANN课程"
           [ "${OUTCOME_ATOMCODE:-}" = "failure" ] && add "AtomCode"
           if [ -z "$bad" ]; then echo "no anomaly"; exit 0; fi
           if [ -z "${FEISHU_WEBHOOK:-}" ]; then echo "::warning title=Feishu::FEISHU_WEBHOOK not set"; exit 0; fi
