@@ -82,6 +82,7 @@ jobs:
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
           ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+          ATOMGIT_WEBIDE: "1"
         shell: bash
         run: |
           set -o pipefail
