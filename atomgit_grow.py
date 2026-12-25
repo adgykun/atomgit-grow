@@ -105,6 +105,9 @@ def _headers(cookie: str, base_url: str, *, post: bool = False) -> dict[str, str
         "User-Agent": USER_AGENT,
         "Referer": "https://atomgit.com/",
         "Origin": "https://atomgit.com",
+        "X-Platform": "web",
+        "X-App-Version": "0",
+        "X-App-Channel": "gitcode-fe",
         "Cookie": cookie,
     }
     access = _access_token(cookie)
@@ -135,7 +138,8 @@ def _request(
     if status_code in (401, 403):
         raise APIError("AUTH_EXPIRED", "login expired (HTTP %d)" % status_code, http_status=status_code)
     if status_code >= 400:
-        raise APIError("HTTP_ERROR", "HTTP %d" % status_code, http_status=status_code)
+        body_snippet = (getattr(response, "text", "") or "").strip().replace("\n", " ")[:200]
+        raise APIError("HTTP_ERROR", "HTTP %d: %s" % (status_code, body_snippet), http_status=status_code)
     text = getattr(response, "text", "") or ""
     try:
         payload = response.json()
