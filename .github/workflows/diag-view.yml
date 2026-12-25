@@ -1,0 +1,101 @@
+name: diag-view
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install -q -r requirements.txt
+          python -m playwright install chromium
+      - name: Diagnose daily-view-recommended
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+        run: |
+          python - <<'PY'
+          import json, os, re, time
+          import requests
+          from playwright.sync_api import sync_playwright
+          import atomgit_grow as grow
+          from daily_tasks import fetch_tasks, normalize_cookie
+
+          cookie = normalize_cookie(grow.load_cookie(os.environ))
+          def pairs(c):
+              out=[]
+              for chunk in c.split(';'):
+                  chunk=chunk.strip()
+                  if chunk and '=' in chunk:
+                      n,v=chunk.split('=',1)
+                      out.append({'name':n.strip(),'value':v.strip(),'domain':'.atomgit.com','path':'/'})
+              return out
+
+          def task_status():
+              s=requests.Session()
+              try:
+                  t=fetch_tasks(s, cookie, grow.resolve_base_url(None))
+                  return t.get('daily-view-recommended')
+              except Exception as e:
+                  return {'error': str(e)[:160]}
+              finally:
+                  s.close()
+
+          out = {'before': task_status(), 'pages': [], 'reports': [], 'clicks': []}
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
+              ctx = browser.new_context(user_agent=grow.USER_AGENT, locale='zh-CN')
+              ctx.add_cookies(pairs(cookie))
+              page = ctx.new_page()
+              page.set_default_timeout(20000)
+              page.on('request', lambda r: out['reports'].append({
+                  'url': r.url[:180], 'method': r.method, 'body': (r.post_data or '')[:400]
+              }) if '/report' in r.url and r.method == 'POST' else None)
+
+              for url in ['https://atomgit.com/setting/points', 'https://atomgit.com/setting/growth', 'https://atomgit.com/?p=seo']:
+                  try:
+                      page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                      page.wait_for_timeout(4000)
+                      info = {'url': url, 'final_url': page.url, 'title': page.title()[:80]}
+                      btn = page.get_by_text('去完成', exact=True)
+                      info['go_count'] = btn.count()
+                      if btn.count():
+                          info['go_html'] = btn.first.evaluate("el => el.closest('div,a,li')?.outerHTML.slice(0,600)")
+                      # 找「每日查看热门/推荐项目」所在卡片
+                      card = page.get_by_text(re.compile('每日查看热门|查看推荐|查看热门'))
+                      info['card_count'] = card.count()
+                      if card.count():
+                          info['card_html'] = card.first.evaluate("el => el.closest('div')?.parentElement?.outerHTML.slice(0,900)")
+                      out['pages'].append(info)
+                  except Exception as e:
+                      out['pages'].append({'url': url, 'error': str(e)[:160]})
+
+              # 打开成长中心页并点「去完成」看跳转目标
+              for url in ['https://atomgit.com/setting/points', 'https://atomgit.com/setting/growth']:
+                  try:
+                      page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                      page.wait_for_timeout(4000)
+                      card = page.get_by_text(re.compile('每日查看热门|查看推荐|查看热门'))
+                      if card.count():
+                          html = card.first.evaluate("el => el.closest('div')?.parentElement?.outerHTML || ''")
+                          m = re.search(r'去完成', html)
+                          if m:
+                              btn = page.get_by_text('去完成', exact=True).first
+                              before = page.url
+                              btn.click()
+                              page.wait_for_timeout(6000)
+                              out['clicks'].append({'from': before, 'to': page.url,
+                                                    'pages': [p.url for p in ctx.pages],
+                                                    'title': page.title()[:80]})
+                              break
+                  except Exception as e:
+                      out['clicks'].append({'error': str(e)[:160]})
+              out['after_go'] = task_status()
+              ctx.close()
+              browser.close()
+          print('DIAGVIEW:' + json.dumps(out, ensure_ascii=False))
+          PY
