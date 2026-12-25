@@ -44,12 +44,14 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 每日分享、每日查看推荐、每日访问 CANN 社区都是前端点击/浏览事件，纯接口不计分。
 `ui_tasks.py` 走双通道：
 
-1. **B（优先）**：Playwright 无头 Chromium 注入 cookie，真实点击「Copy invite link」、
-   点击推荐页首个卡片标题、打开 `/cann`；
+1. **B（优先）**：Playwright 无头 Chromium 以 `zh-CN` 注入 cookie，真实点击「复制邀请链接」、
+   点击推荐页首个卡片标题、打开 `/cann`（推荐页必须用中文界面：任务 59 只认
+   `/api/v1/report?event_id=PC_PageClick` + `module_name="推荐_今日热门"`，
+   英文界面发的是 `/api/v2/report` + `推荐_Trending today`，不会结算）；
 2. **A（兜底）**：浏览器不可用或点击失败时，重放对应埋点
    `POST https://web-api.atomgit.com/api/v1/report?event_id=page_click`
    `{"button_name":"常规邀请_复制邀请链接_PC"}` /
-   `POST .../api/v2/report?event_id=PC_PageClick`（携带 repo_id）。
+   `POST .../api/v1/report?event_id=PC_PageClick`（携带 repo_id 与 `推荐_今日热门`）。
 
 > 重放埋点属于伪造前端点击事件，风控风险高于真实点击；默认 B 失败才降级。
 > 本地实测：headless 三项均按 B 通道通过（`method: browser`）。
