@@ -33,12 +33,12 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      # 固定版本 v5.3.0：缓存二进制，避免每次运行都依赖 AtomGit release API（常 429）
+      # 固定版本 v5.3.1：缓存二进制，避免每次运行都依赖 AtomGit release API（常 429）
       - name: Cache AtomCode CLI
         uses: actions/cache@v4
         with:
           path: ~/.local/bin/atomcode
-          key: atomcode-cli-v5.3.0-${{ runner.os }}-${{ runner.arch }}
+          key: atomcode-cli-v5.3.1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install dependencies
         run: |

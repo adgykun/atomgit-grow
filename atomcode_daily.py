@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -33,10 +35,12 @@ TASK_NAME = "month-use-atomcode"
 CODINGPLAN_URL = "https://atomgit.com/?tn=atomcode-coding-plan"
 REMAIN_RE = re.compile(r"Remaining\s*\n?\s*(\d+)\s*/\s*7\s*days")
 INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
-# 固定到有官方 sha256 清单的稳定版本：避免上游发布新版本但漏发校验清单时
-# 安装失败（v5.3.1 曾出现 "no published sha256 for v5.3.1/linux-x64"），
-# 也避免为装上未校验二进制而长期打开 ATOMCODE_ALLOW_UNVERIFIED。
-PINNED_VERSION = "v5.3.0"
+# 固定到 v5.3.1：v5.3.0 在已登录状态下对话会报
+# "builder error: relative URL without a base"，v5.3.1 修复了该问题。
+# 官方仅为 latest release 发布 sha256 清单，钉定版本没有清单，
+# 因此这里钉住已验证的 linux-x64 二进制 sha256，安装后自行校验完整性。
+PINNED_VERSION = "v5.3.1"
+PINNED_SHA256 = {"linux-x64": "11b48355ccbe2d40324b2c0e6a9187a478c9a871b83d380263359fd21e3b9615"}
 DEFAULT_PROMPT = "reply with the single word: ok"
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".atomcode-state.json")
 LOGIN_URL_RE = re.compile(r"https://acs\.atomgit\.com/s/[A-Za-z0-9]+")
@@ -67,17 +71,36 @@ def binary_version(binary: Optional[str]) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def platform_key() -> str:
+    os_name = {"linux": "linux", "darwin": "darwin"}.get(platform.system().lower(), platform.system().lower())
+    arch_name = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower(), platform.machine().lower())
+    return "%s-%s" % (os_name, arch_name)
+
+
+def sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def install_binary() -> str:
     prefix = os.path.join(os.path.expanduser("~"), ".local", "bin")
     os.makedirs(prefix, exist_ok=True)
     binary = os.path.join(prefix, "atomcode")
     expected = PINNED_VERSION.lstrip("v")
+    expected_digest = PINNED_SHA256.get(platform_key())
     if binary_version(binary) == expected:
-        log("CLI %s already installed at %s" % (expected, binary))
-        return binary
-    # 固定版本 + 保留官方 sha256 校验；显式清掉 ALLOW_UNVERIFIED，防止环境残留绕过校验。
-    env = dict(os.environ, ATOMCODE_PREFIX=prefix, ATOMCODE_VERSION=PINNED_VERSION)
-    env.pop("ATOMCODE_ALLOW_UNVERIFIED", None)
+        if not expected_digest or sha256_file(binary) == expected_digest:
+            log("CLI %s already installed at %s" % (expected, binary))
+            return binary
+        log("cached CLI sha256 mismatch, reinstalling")
+    # 钉定版本无官方清单，install.sh 需要 ALLOW_UNVERIFIED=1 才会下载；
+    # 下载完成后用 PINNED_SHA256 自行校验，不长期信任未校验二进制。
+    env = dict(os.environ, ATOMCODE_PREFIX=prefix, ATOMCODE_VERSION=PINNED_VERSION,
+               ATOMCODE_ALLOW_UNVERIFIED="1")
     log("installing CLI %s into %s" % (PINNED_VERSION, prefix))
     attempts = 3
     last_err = ""
@@ -88,6 +111,9 @@ def install_binary() -> str:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         if proc.returncode == 0 and binary_version(binary) == expected:
+            actual_digest = sha256_file(binary)
+            if expected_digest and actual_digest != expected_digest:
+                raise RuntimeError("atomcode sha256 mismatch for %s: %s" % (platform_key(), actual_digest))
             return binary
         last_err = (proc.stderr or proc.stdout or "").strip()
         log("install attempt %d/%d failed rc=%s: %s" % (attempt, attempts, proc.returncode, last_err[-800:]))
