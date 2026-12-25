@@ -149,8 +149,11 @@ def chat(binary: str, prompt: str, *, timeout_s: int = 180) -> dict[str, Any]:
     started = time.time()
     proc = subprocess.run([binary, "-p", prompt, "--no-telemetry", "--output-format", "text"],
                           capture_output=True, text=True, timeout=timeout_s)
-    return {"rc": proc.returncode, "reply": (proc.stdout or "").strip()[:200],
-            "elapsed": int(time.time() - started)}
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0 and stderr:
+        log("chat failed rc=%s: %s" % (proc.returncode, stderr[-600:]))
+    return {"rc": proc.returncode, "reply": (proc.stdout or "").strip()[:2000],
+            "elapsed": int(time.time() - started), "stderr": stderr[-600:]}
 
 
 def load_state() -> dict:
@@ -225,7 +228,7 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
         state = load_state()
         remain = codingplan_remaining(cookie)
         report["codingplan_remaining"] = remain
-        if state.get("last_attempt") == today_tag():
+        if state.get("last_attempt") == today_tag() and state.get("last_chat") == 0:
             report.update({"result": "SKIP", "ok": True,
                            "message": "already attempted today, remaining=%s/7d" % remain})
             grow.emit(report)
