@@ -14,90 +14,20 @@ jobs:
       - run: |
           python -m pip install -q -r requirements.txt
           python -m playwright install chromium
-      - name: Diagnose click-to-detail completion
+      - name: Verify ui_tasks fix
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_FORCE_UI: "1"
         run: |
+          python ui_tasks.py
           python - <<'PY'
-          import json, os, re, time
-          import requests
-          from playwright.sync_api import sync_playwright
+          import os, requests
           import atomgit_grow as grow
           from daily_tasks import fetch_tasks, normalize_cookie
-
           cookie = normalize_cookie(grow.load_cookie(os.environ))
-          def pairs(c):
-              out=[]
-              for chunk in c.split(';'):
-                  chunk=chunk.strip()
-                  if chunk and '=' in chunk:
-                      n,v=chunk.split('=',1)
-                      out.append({'name':n.strip(),'value':v.strip(),'domain':'.atomgit.com','path':'/'})
-              return out
-          def task_status():
-              s=requests.Session()
-              try:
-                  t=fetch_tasks(s, cookie, grow.resolve_base_url(None))
-                  x=t.get('daily-view-recommended', {})
-                  return {'status': x.get('status'), 'current_count': x.get('current_count')}
-              except Exception as e:
-                  return {'error': str(e)[:160]}
-              finally:
-                  s.close()
-
-          out = {'before': task_status(), 'stage': [], 'reports': []}
-          with sync_playwright() as pw:
-              browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
-              ctx = browser.new_context(user_agent=grow.USER_AGENT, locale='zh-CN', timezone_id='Asia/Shanghai')
-              ctx.add_cookies(pairs(cookie))
-              page = ctx.new_page()
-              page.set_default_timeout(20000)
-              def on_req(r):
-                  if '/report' in r.url and r.method == 'POST':
-                      out['reports'].append({'url': r.url[:170], 'body': (r.post_data or '')[:300]})
-              page.on('request', on_req)
-
-              page.goto('https://atomgit.com/?p=seo', wait_until='domcontentloaded', timeout=30000)
-              page.wait_for_timeout(6000)
-              out['stage'].append({'step': 'opened', 'url': page.url, 'status': task_status()})
-
-              # 找到「今日热门」模块第一个卡片标题与链接
-              info = page.evaluate("""() => {
-                  const nodes = [...document.querySelectorAll('div,section')]
-                      .filter(el => /热门推荐|今日热门|Popular recommendations|Trending today/i.test((el.innerText||'').slice(0,200)));
-                  const node = nodes.sort((a,b)=>(b.innerText||'').length-(a.innerText||'').length)[0];
-                  if (!node) return {text:'', first:null};
-                  node.scrollIntoView({block:'center'});
-                  const text = node.innerText || '';
-                  const lines = text.split('\\n').map(s=>s.trim()).filter(Boolean);
-                  let title = null;
-                  for (let i=0;i<lines.length;i++) {
-                      if (/^TOP\\s*\\d+/i.test(lines[i])) { title = lines[i+1] || null; break; }
-                  }
-                  const a = title ? [...document.querySelectorAll('a')].find(x=>x.innerText.trim()===title) : null;
-                  return {text: text.slice(0,300), title, href: a ? a.href : null,
-                          target: a ? a.target : null};
-              }""")
-              out['card'] = info
-              title = info.get('title')
-              if title:
-                  before_n = len(out['reports'])
-                  page.get_by_text(title, exact=True).first.click()
-                  page.wait_for_timeout(6000)
-                  all_pages=[{'url': p.url, 'title': p.title()[:80]} for p in ctx.pages]
-                  out['stage'].append({'step': 'clicked_card', 'pages': all_pages,
-                                       'new_reports': out['reports'][before_n:], 'status': task_status()})
-                  # 若新标签页打开了详情，等它加载完再查一次
-                  page.wait_for_timeout(4000)
-                  out['stage'].append({'step': 'after_wait', 'status': task_status()})
-                  # 直接在同一标签页打开项目详情页
-                  if info.get('href'):
-                      b2 = len(out['reports'])
-                      page.goto(info['href'], wait_until='domcontentloaded', timeout=30000)
-                      page.wait_for_timeout(6000)
-                      out['stage'].append({'step': 'goto_detail', 'url': page.url,
-                                           'new_reports': out['reports'][b2:], 'status': task_status()})
-              ctx.close()
-              browser.close()
-          print('DIAGVIEW2:' + json.dumps(out, ensure_ascii=False))
+          s = requests.Session()
+          t = fetch_tasks(s, cookie, grow.resolve_base_url(None))
+          x = t.get('daily-view-recommended', {})
+          print('VERIFY_TASK59: status=%s current_count=%s' % (x.get('status'), x.get('current_count')))
+          s.close()
           PY

@@ -33,13 +33,15 @@ PROJECT_URL = "https://atomgit.com/adgykun/wzry-lab"  # WebIDE 任务用的自�
 
 SHARE_BEACON = ("%s/api/v1/report?event_id=page_click" % WEB_API,
                 {"button_name": "常规邀请_复制邀请链接_PC"})
-VIEW_BEACON = ("%s/api/v2/report?event_id=PC_PageClick" % WEB_API,
-               {"repo_id": 0, "module_name": "推荐_Trending today", "page": 1,
+# 中文界面（zh-CN）点击推荐卡片时发出的真实埋点；英文界面发的是
+# /api/v2/report 且 module_name="推荐_Trending today"，服务端不结算任务 59。
+VIEW_BEACON = ("%s/api/v1/report?event_id=PC_PageClick" % WEB_API,
+               {"repo_id": 0, "module_name": "推荐_今日热门", "page": 1,
                 "repo_index": 0, "Project_card_star": "card"})
 
 SHARE_TEXTS = ("Copy invite link", "复制邀请链接", "复制链接")
 SHARE_REGEX = "Copy invite link|复制邀请链接|复制链接"
-RECOMMEND_REGEX = "Popular recommendations|热门推荐"
+RECOMMEND_REGEX = "今日热门|热门推荐|Popular recommendations|Trending today"
 
 
 def _extra_headers(cookie: str) -> dict[str, str]:
@@ -118,7 +120,8 @@ def browser_tasks(cookie: str, timeout_ms: int = 30000) -> dict[str, Any]:
         browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
         context = browser.new_context(
             user_agent=grow.USER_AGENT,
-            locale="en-US",
+            # 任务 59 只认中文界面发出的 /api/v1/report + module_name="推荐_今日热门"
+            locale="zh-CN",
             permissions=["clipboard-read", "clipboard-write"],
         )
         context.add_cookies(_cookie_pairs(cookie))
