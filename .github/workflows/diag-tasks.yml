@@ -1,0 +1,37 @@
+name: diag-tasks
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -q -r requirements.txt
+      - name: Dump task scores
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        run: |
+          python - <<'PY'
+          import os, requests, json
+          import atomgit_grow as grow
+          from daily_tasks import normalize_cookie, _headers
+          cookie = normalize_cookie(grow.load_cookie(os.environ))
+          base = grow.resolve_base_url(None)
+          s = requests.Session()
+          for t in (0, 1):
+              r = s.get(base + '/uc/api/v1/task', headers=_headers(cookie),
+                        params={'page': 1, 'per_page': 100, 'type': t}, timeout=30)
+              data = r.json()
+              print('DIAGTASKS: type=%s total=%s' % (t, data.get('total')))
+              for x in data.get('content', []):
+                  print('DIAGTASKS: %s | %s | score=%s | growth=%s | status=%s | period=%s | freq=%s | task_id=%s' % (
+                      x.get('name'), x.get('cn_name'), x.get('score'), x.get('growth'),
+                      x.get('status'), x.get('period'), x.get('frequency'), x.get('task_id')))
+          s.close()
+          PY
