@@ -57,15 +57,20 @@ def install_binary() -> str:
     os.makedirs(prefix, exist_ok=True)
     env = dict(os.environ, ATOMCODE_PREFIX=prefix)
     log("installing CLI into %s" % prefix)
-    subprocess.run(
-        ["sh", "-c", "curl -fsSL %s | sh" % INSTALL_URL],
-        check=True, env=env, timeout=300,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
     binary = os.path.join(prefix, "atomcode")
-    if not os.path.isfile(binary):
-        raise RuntimeError("install finished but binary missing")
-    return binary
+    attempts = 3
+    last_err = ""
+    for attempt in range(1, attempts + 1):
+        proc = subprocess.run(
+            ["sh", "-c", "curl -fsSL %s | sh" % INSTALL_URL],
+            env=env, timeout=300,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if proc.returncode == 0 and os.path.isfile(binary):
+            return binary
+        last_err = (proc.stderr or proc.stdout or "").strip()
+        log("install attempt %d/%d failed rc=%s: %s" % (attempt, attempts, proc.returncode, last_err[-800:]))
+    raise RuntimeError("atomcode install failed after %d attempts: %s" % (attempts, last_err[-800:] or "unknown"))
 
 
 def is_logged_in(binary: str) -> bool:
