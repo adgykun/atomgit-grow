@@ -55,7 +55,9 @@ def find_binary(explicit: Optional[str] = None) -> Optional[str]:
 def install_binary() -> str:
     prefix = os.path.join(os.path.expanduser("~"), ".local", "bin")
     os.makedirs(prefix, exist_ok=True)
-    env = dict(os.environ, ATOMCODE_PREFIX=prefix)
+    # v5.3.1 等“钉定版本”没有 sha256 校验清单，install.sh 会拒绝安装；
+    # 设为允许未校验安装(官方域名+HTTPS)以保证稳定。
+    env = dict(os.environ, ATOMCODE_PREFIX=prefix, ATOMCODE_ALLOW_UNVERIFIED="1")
     log("installing CLI into %s" % prefix)
     binary = os.path.join(prefix, "atomcode")
     attempts = 3
