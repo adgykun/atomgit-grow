@@ -122,11 +122,14 @@ jobs:
           python - <<'PY'
           import os, requests
           import atomgit_grow as grow
-          from daily_tasks import claim_all, normalize_cookie
+          from daily_tasks import claim_all, fetch_tasks, normalize_cookie
           cookie = normalize_cookie(grow.load_cookie(os.environ))
+          base = grow.resolve_base_url(None)
           session = requests.Session()
           try:
-              print("claim-all:", claim_all(session, cookie, grow.resolve_base_url(None)))
+              pending = [name for name, task in fetch_tasks(session, cookie, base).items()
+                         if task.get("status") == 0]
+              print("claim-all:", claim_all(session, cookie, base) if pending else "no pending rewards")
           finally:
               session.close()
           PY
