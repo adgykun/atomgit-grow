@@ -128,6 +128,15 @@ def is_logged_in(binary: str) -> bool:
     return "Logged in as" in (out or "")
 
 
+def status_info(binary: str) -> dict[str, Any]:
+    try:
+        out = subprocess.run([binary, "status", "--json"], capture_output=True, text=True, timeout=40).stdout
+        data = json.loads(out or "{}")
+        return {k: data.get(k) for k in ("authenticated", "codingplan_status")}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
@@ -180,14 +189,25 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if is_logged_in(binary):
+            info = status_info(binary)
+            if info.get("codingplan_status") not in (None, "not_authenticated"):
+                break
+            time.sleep(3)
             break
         time.sleep(5)
     logged = is_logged_in(binary)
+    # login 在 OAuth 之后还会领取/写入 CodingPlan 模型配置（含 base_url）；
+    # 立即 kill 会与配置落盘形成竞态，导致 chat 报 "relative URL without a base"。
+    # 先等进程自行退出（最多 60s），超时再强制结束。
     try:
-        proc.kill()
-    except Exception:  # noqa: BLE001
-        pass
-    return {"url": url, "button": clicked, "authorized": authorized, "logged_in": logged}
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    return {"url": url, "button": clicked, "authorized": authorized, "logged_in": logged,
+            "status": status_info(binary)}
 
 
 def chat(binary: str, prompt: str, *, timeout_s: int = 120, attempts: int = 3) -> dict[str, Any]:
@@ -310,13 +330,19 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
             binary = install_binary()
         report["binary"] = binary
         report["cli_version"] = binary_version(binary)
+        report["status"] = status_info(binary)
         if not is_logged_in(binary):
             report["login"] = login(binary, cookie)
             if not report["login"].get("logged_in"):
                 report.update({"result": "LOGIN_FAILED", "ok": False})
                 grow.emit(report)
                 return 1
-        report["chat"] = chat(binary, str(values.get("ATOMCODE_PROMPT") or DEFAULT_PROMPT))
+        prompt = str(values.get("ATOMCODE_PROMPT") or DEFAULT_PROMPT)
+        report["chat"] = chat(binary, prompt)
+        if report["chat"].get("rc") != 0 and "relative URL without a base" in (report["chat"].get("stderr") or ""):
+            log("chat failed due to missing base URL; re-login and retry once")
+            report["relogin"] = login(binary, cookie)
+            report["chat"] = chat(binary, prompt)
         save_state({"last_attempt": today_tag(), "last_chat": report["chat"].get("rc")})
         report.update({"result": "OK", "ok": report["chat"].get("rc") == 0})
     except Exception as exc:  # noqa: BLE001
