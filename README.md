@@ -68,10 +68,10 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 ### AtomCode（atomcode_daily.py）
 成长中心 `month-use-atomcode` 要求：装 CLI → `login` → 任意一次对话。脚本：
 
-1. 先查任务状态：待完成就走流程；已领则**每天仍尝试一次**（同日重复触发跳过，状态记在 `.atomcode-state.json` 并回写仓库）；
+1. 先查任务状态：待完成就走流程；已领则**每天仍尝试一次**（同日成功才跳过，失败允许当天重试，状态记在 `.atomcode-state.json` 并回写仓库）；
 2. 没装或版本不符就 `curl install.sh | sh` 安装固定版本 `v5.3.1`（v5.3.0 已登录对话会报 `relative URL without a base`；钉定版本无官方清单，由脚本用 `PINNED_SHA256` 自校验，`ATOMCODE_PREFIX` 免 sudo；Actions 用 `actions/cache` 缓存二进制，避免依赖常 429 的 release API）；
-3. `atomcode login` 打印 `https://acs.atomgit.com/s/<id>`，Playwright 带 cookie 点 **Authorize**，CLI 随即 `Logged in as`；
-4. `atomcode -p "..."` 跑一次 headless 对话。
+3. `atomcode login` 打印 `https://acs.atomgit.com/s/<id>`，Playwright 带 cookie 点 **Authorize**；**等 login 进程自行退出并确认 `codingplan_status=available`** 后才继续——过早 kill 会导致 CodingPlan 模型配置（base_url）未落盘，对话报 `relative URL without a base`；
+4. `atomcode -p "..."` 跑一次 headless 对话（失败退避重试 3 次；若仍报缺 base URL 则重新登录自愈；stderr 与 `status` 均写入报告便于排查）。
 
 > CodingPlan 是 **7 天一轮**：有效期内重复领取不会延长（实测仍显示 `3d / 7d remaining`），到期后第一次运行才会重新领取。
 > 30 天的 Lite / Pro 档位是**积分兑换**（Lite 2,990 分、Pro 4,990 分），不是免费；`Limited Time Free` 只是文案。
