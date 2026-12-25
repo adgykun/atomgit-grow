@@ -33,6 +33,10 @@ TASK_NAME = "month-use-atomcode"
 CODINGPLAN_URL = "https://atomgit.com/?tn=atomcode-coding-plan"
 REMAIN_RE = re.compile(r"Remaining\s*\n?\s*(\d+)\s*/\s*7\s*days")
 INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
+# 固定到有官方 sha256 清单的稳定版本：避免上游发布新版本但漏发校验清单时
+# 安装失败（v5.3.1 曾出现 "no published sha256 for v5.3.1/linux-x64"），
+# 也避免为装上未校验二进制而长期打开 ATOMCODE_ALLOW_UNVERIFIED。
+PINNED_VERSION = "v5.3.0"
 DEFAULT_PROMPT = "reply with the single word: ok"
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".atomcode-state.json")
 LOGIN_URL_RE = re.compile(r"https://acs\.atomgit\.com/s/[A-Za-z0-9]+")
@@ -52,14 +56,29 @@ def find_binary(explicit: Optional[str] = None) -> Optional[str]:
     return local if os.path.isfile(local) else None
 
 
+def binary_version(binary: Optional[str]) -> Optional[str]:
+    if not binary:
+        return None
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=20).stdout
+    except Exception:  # noqa: BLE001
+        return None
+    match = re.search(r"(\d+\.\d+\.\d+)", out or "")
+    return match.group(1) if match else None
+
+
 def install_binary() -> str:
     prefix = os.path.join(os.path.expanduser("~"), ".local", "bin")
     os.makedirs(prefix, exist_ok=True)
-    # v5.3.1 等“钉定版本”没有 sha256 校验清单，install.sh 会拒绝安装；
-    # 设为允许未校验安装(官方域名+HTTPS)以保证稳定。
-    env = dict(os.environ, ATOMCODE_PREFIX=prefix, ATOMCODE_ALLOW_UNVERIFIED="1")
-    log("installing CLI into %s" % prefix)
     binary = os.path.join(prefix, "atomcode")
+    expected = PINNED_VERSION.lstrip("v")
+    if binary_version(binary) == expected:
+        log("CLI %s already installed at %s" % (expected, binary))
+        return binary
+    # 固定版本 + 保留官方 sha256 校验；显式清掉 ALLOW_UNVERIFIED，防止环境残留绕过校验。
+    env = dict(os.environ, ATOMCODE_PREFIX=prefix, ATOMCODE_VERSION=PINNED_VERSION)
+    env.pop("ATOMCODE_ALLOW_UNVERIFIED", None)
+    log("installing CLI %s into %s" % (PINNED_VERSION, prefix))
     attempts = 3
     last_err = ""
     for attempt in range(1, attempts + 1):
@@ -68,7 +87,7 @@ def install_binary() -> str:
             env=env, timeout=300,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        if proc.returncode == 0 and os.path.isfile(binary):
+        if proc.returncode == 0 and binary_version(binary) == expected:
             return binary
         last_err = (proc.stderr or proc.stdout or "").strip()
         log("install attempt %d/%d failed rc=%s: %s" % (attempt, attempts, proc.returncode, last_err[-800:]))
@@ -145,15 +164,29 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
     return {"url": url, "button": clicked, "authorized": authorized, "logged_in": logged}
 
 
-def chat(binary: str, prompt: str, *, timeout_s: int = 180) -> dict[str, Any]:
+def chat(binary: str, prompt: str, *, timeout_s: int = 120, attempts: int = 3) -> dict[str, Any]:
+    """跑一次 headless 对话；首次 rc!=0 多为登录态刚建立时的瞬时失败，短暂退避后重试。"""
     started = time.time()
-    proc = subprocess.run([binary, "-p", prompt, "--no-telemetry", "--output-format", "text"],
-                          capture_output=True, text=True, timeout=timeout_s)
-    stderr = (proc.stderr or "").strip()
-    if proc.returncode != 0 and stderr:
-        log("chat failed rc=%s: %s" % (proc.returncode, stderr[-600:]))
-    return {"rc": proc.returncode, "reply": (proc.stdout or "").strip()[:2000],
-            "elapsed": int(time.time() - started), "stderr": stderr[-600:]}
+    errors: list[str] = []
+    proc = None
+    stderr = ""
+    for attempt in range(1, attempts + 1):
+        proc = subprocess.run([binary, "-p", prompt, "--no-telemetry", "--output-format", "text"],
+                              capture_output=True, text=True, timeout=timeout_s)
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 0:
+            if errors:
+                log("chat succeeded on attempt %d/%d" % (attempt, attempts))
+            return {"rc": 0, "reply": (proc.stdout or "").strip()[:2000],
+                    "elapsed": int(time.time() - started), "stderr": stderr[-600:],
+                    "attempts": attempt, "errors": errors}
+        errors.append("attempt %d rc=%s: %s" % (attempt, proc.returncode, stderr[-300:]))
+        log("chat attempt %d/%d failed rc=%s: %s" % (attempt, attempts, proc.returncode, stderr[-600:]))
+        if attempt < attempts:
+            time.sleep(3)
+    return {"rc": proc.returncode if proc else 1, "reply": (proc.stdout or "").strip()[:2000] if proc else "",
+            "elapsed": int(time.time() - started), "stderr": stderr[-600:],
+            "attempts": attempts, "errors": errors}
 
 
 def load_state() -> dict:
@@ -247,9 +280,10 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
 
     binary = find_binary(str(values.get("ATOMCODE_BIN") or "").strip() or None)
     try:
-        if not binary:
+        if binary_version(binary) != PINNED_VERSION.lstrip("v"):
             binary = install_binary()
         report["binary"] = binary
+        report["cli_version"] = binary_version(binary)
         if not is_logged_in(binary):
             report["login"] = login(binary, cookie)
             if not report["login"].get("logged_in"):
@@ -269,7 +303,7 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
 
 def main(argv: Optional[list[str]] = None) -> int:
     import argparse
-    argparse.ArgumentParser(description="AtomAtome 月度任务：安装登录 + 一次对话").parse_args(argv)
+    argparse.ArgumentParser(description="AtomCode 月度任务：安装登录 + 一次对话").parse_args(argv)
     return run()
 
 
