@@ -218,6 +218,21 @@ def _pending_tasks(cookie: str) -> dict[str, int]:
     return {name: int(task.get("status", 2)) for name, task in tasks.items()}
 
 
+def claim_unclaimed(cookie: str) -> bool:
+    """点击完成后立刻按前端「一键领取」领掉待领奖励，避免长期停在 status=0。"""
+    from daily_tasks import claim_all, fetch_tasks
+    session = requests.Session()
+    try:
+        base = grow.resolve_base_url(None)
+        tasks = fetch_tasks(session, cookie, base)
+        if not any(task.get("status") == 0 for task in tasks.values()):
+            return False
+        claim_all(session, cookie, base)
+        return True
+    finally:
+        session.close()
+
+
 def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     try:
         cookie = normalize_cookie(grow.load_cookie(env))
@@ -292,6 +307,12 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
             report["method"]["cann"] = "browser"
         else:
             report["method"]["cann"] = "unavailable"  # 只有真实浏览才能计数
+
+    try:
+        if claim_unclaimed(cookie):
+            report["claimed_all"] = True
+    except Exception as exc:  # noqa: BLE001
+        report["claim_error"] = str(exc)[:160]
 
     grow.emit(report)
     return 0 if all(report["method"].get(k) in ("browser", "replay")

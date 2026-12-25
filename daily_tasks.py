@@ -8,7 +8,7 @@
     每日任务完成由平台事件统计，其中三类可以由接口直接触发：
       POST /api/v2/projects/{id}/star                  → daily-star-project
       POST /api/v2/projects/{id}/repository/files       → daily-update-project
-    领奖：POST /uc/api/v1/task/{task_id}/points
+    领奖：POST /uc/api/v1/task/claim-all（一键领取，逐项 /uc/api/v1/task/{task_id}/points 兜底）
 
 不做的两项（前端点击事件，接口不计分，需人工 1 次点击）：
     每日分享（成长中心 → 邀请好友 → 复制邀请链接）
@@ -29,6 +29,7 @@ from typing import Any, Mapping, Optional
 import atomgit_grow as grow
 
 UNCOMPLETED_PATH = "/uc/api/v1/task/v2/uncompleted"
+CLAIM_ALL_PATH = "/uc/api/v1/task/claim-all"
 CLAIM_PATH = "/uc/api/v1/task/%d/points"
 STAR_PATH = "/api/v2/projects/%d/star"
 MY_PROJECTS_PATH = "/api/v2/projects/user/projects"
@@ -95,6 +96,11 @@ def fetch_tasks(session, cookie: str, base_url: str) -> dict[str, dict[str, Any]
             if name and name not in tasks:
                 tasks[name] = task
     return tasks
+
+
+def claim_all(session, cookie: str, base_url: str) -> Any:
+    """对应成长中心「一键领取」按钮（2026-12-25 实测），无请求体，返回 true。"""
+    return _call(session, cookie, "POST", base_url + CLAIM_ALL_PATH)
 
 
 def claim_task(session, cookie: str, base_url: str, task_id: int) -> Any:
@@ -167,15 +173,25 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
 
         report["daily"] = actions
 
+        pending = [(name, task) for name, task in tasks.items()
+                   if task.get("status") == STATUS_DONE_UNCLAIMED]
         claimed, claim_errors = [], []
-        for name, task in tasks.items():
-            if task.get("status") != STATUS_DONE_UNCLAIMED:
-                continue
-            try:
-                claim_task(session, cookie, base_url, int(task["task_id"]))
-                claimed.append({"task": name, "score": task.get("score")})
-            except grow.APIError as exc:
-                claim_errors.append({"task": name, "error": exc.message})
+        # 优先走前端「一键领取」：一次领掉所有待领积分（包含未列在 uncompleted 里的任务）
+        all_ok = False
+        try:
+            all_ok = claim_all(session, cookie, base_url) is not False
+            report["claim_all"] = True
+        except grow.APIError as exc:
+            report["claim_all_error"] = exc.message
+        if all_ok:
+            claimed = [{"task": name, "score": task.get("score")} for name, task in pending]
+        else:
+            for name, task in pending:
+                try:
+                    claim_task(session, cookie, base_url, int(task["task_id"]))
+                    claimed.append({"task": name, "score": task.get("score")})
+                except grow.APIError as exc:
+                    claim_errors.append({"task": name, "error": exc.message})
         report["claimed"] = claimed
         if claim_errors:
             report["claim_errors"] = claim_errors

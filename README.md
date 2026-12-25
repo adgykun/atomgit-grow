@@ -34,6 +34,7 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 | 签到 | POST | `/uc/api/v1/task/sign-in` |
 | 未完成任务 | GET | `/uc/api/v1/task/v2/uncompleted?limit=N` |
 | 未领取奖励 | GET | `/uc/api/v1/task/unclaimed` |
+| 一键领取（与页面按钮一致） | POST | `/uc/api/v1/task/claim-all` |
 | 登录态续期 | POST | `/uc/api/v1/user/token/refresh?refresh_token=X` + `Authorization: Bearer <access>` |
 | 每日 Star | POST | `/api/v2/projects/{id}/star` |
 | 每日更新项目 | POST | `/api/v2/projects/{id}/repository/files`（提交 `daily-update.md`） |
@@ -55,6 +56,8 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 
 > 重放埋点属于伪造前端点击事件，风控风险高于真实点击；默认 B 失败才降级。
 > 本地实测：headless 三项均按 B 通道通过（`method: browser`）。
+> UI 点击完成后会立刻调用 `POST /uc/api/v1/task/claim-all`（页面「一键领取」），
+> `daily_tasks.py` 与 workflow 末尾也各兜底一次，杜绝任务停在「待领取」。
 
 ### CANN 课程学习（cann_study.py）
 `cann-study-part`（每节 200 分，日上限 8 次，1 小时内结算）由 `cann_study.py` 完成：

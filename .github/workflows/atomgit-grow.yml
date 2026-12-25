@@ -110,6 +110,27 @@ jobs:
           set -o pipefail
           python daily_tasks.py | tee -a atomgit-report.jsonl
 
+      # 对应成长中心「一键领取」按钮：即使上面某步异常，也兜底把待领积分一次领掉
+      - name: Claim all pending rewards (one-click)
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, requests
+          import atomgit_grow as grow
+          from daily_tasks import claim_all, normalize_cookie
+          cookie = normalize_cookie(grow.load_cookie(os.environ))
+          session = requests.Session()
+          try:
+              print("claim-all:", claim_all(session, cookie, grow.resolve_base_url(None)))
+          finally:
+              session.close()
+          PY
+
       - name: Run AtomCode monthly task (install/login/one chat)
         id: atomcode
         if: steps.credentials.outputs.available == 'true'
