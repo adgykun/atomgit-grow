@@ -66,8 +66,9 @@ jobs:
           set -o pipefail
           python atomgit_grow.py | tee atomgit-report.jsonl
           rc=${PIPESTATUS[0]}
-          if [ "$rc" -eq 2 ]; then
-            echo "::error title=AtomGit Grow::Login expired or cookie invalid; re-login and update ATOMGIT_COOKIE secret."
+          if [ "$rc" -ne 0 ]; then
+            detail=$(tail -n1 atomgit-report.jsonl 2>/dev/null || true)
+            echo "::error title=AtomGit Grow::失败 rc=${rc} — ${detail:-无报告输出}"
           fi
           exit "$rc"
 
