@@ -12,38 +12,38 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -q -r requirements.txt
-      - name: Probe update file API
+      - name: Probe daily update settlement
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
           ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
         run: |
           python - <<'PY'
-          import os, requests
+          import os, time, datetime, requests
           import atomgit_grow as grow
           from daily_tasks import normalize_cookie, _headers, fetch_tasks
           cookie = normalize_cookie(grow.load_cookie(os.environ))
           base = grow.resolve_base_url(None)
           s = requests.Session()
+          def status(tag):
+              t = fetch_tasks(s, cookie, base).get('daily-update-project', {})
+              print('DIAGSET: %s status=%s compile_time=%s' % (tag, t.get('status'), t.get('compile_time')))
+              return t.get('status')
+          status('start')
           mine = s.get(base + '/api/v2/projects/user/projects', headers=_headers(cookie),
                        params={'page': 1, 'per_page': 1}, timeout=30).json()
           repo = (mine or {}).get('content', [{}])[0]
           rid, br = repo['id'], repo.get('default_branch') or 'main'
-          body = {'file_path': 'daily-update.md', 'branch': br,
-                  'commit_message': 'chore: daily update probe',
-                  'content': 'daily update probe\n'}
-          for method, path, payload in [
-              ('PUT', f'/api/v2/projects/{rid}/repository/files', body),
-              ('PUT', f'/api/v2/projects/{rid}/repository/files/daily-update.md', body),
-              ('POST', f'/api/v2/projects/{rid}/repository/files', dict(body, sha='111c7c692394bcc7ae0b73e35e6e55fd13d4cf6e')),
-          ]:
-              try:
-                  r = s.request(method, base + path, headers=_headers(cookie, post=True), json=payload, timeout=30)
-                  print('DIAGPUT:', method, path, '->', r.status_code, r.text[:500])
-                  if r.status_code < 300:
-                      break
-              except Exception as e:
-                  print('DIAGPUT ERR:', method, path, str(e)[:200])
-          t = fetch_tasks(s, cookie, base)
-          print('DIAGPUT: daily-update-project status=', t.get('daily-update-project', {}).get('status'))
+          stamp = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d-%H%M%S')
+          body = {'file_path': 'daily-update-%s.md' % stamp, 'branch': br,
+                  'commit_message': 'chore: daily update ' + stamp,
+                  'content': 'daily update %s\n' % stamp}
+          r = s.post(base + f'/api/v2/projects/{rid}/repository/files',
+                     headers=_headers(cookie, post=True), json=body, timeout=30)
+          print('DIAGSET: POST unique ->', r.status_code, r.text[:400])
+          for i in range(6):
+              time.sleep(5)
+              st = status('after %ds' % ((i + 1) * 5))
+              if st != 2:
+                  break
           s.close()
           PY
