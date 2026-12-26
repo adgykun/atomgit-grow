@@ -1,6 +1,7 @@
 import json
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,8 @@ class FakeResponse:
         self.text = text if text is not None else json.dumps(payload)
 
     def json(self):
+        if self.payload is None:
+            raise ValueError("not json")
         return self.payload
 
 
@@ -120,6 +123,36 @@ class AtomGitGrowTests(unittest.TestCase):
         )
         self.assertEqual(2, code)
         self.assertEqual("AUTH_EXPIRED", lines[-1]["result"])
+
+    def test_invalid_json_retries_then_succeeds(self):
+        html = FakeResponse(None, status_code=200, text="<html>maintenance</html>")
+        factory = factory_for([
+            html,                                                         # sign_status 首次非 JSON
+            FakeResponse({"is_sign_in": True}),                           # 重试成功
+            FakeResponse({}),                                             # unclaimed
+            FakeResponse({"access_token": "newacc", "refresh_token": "newref"}),
+        ])
+        with unittest.mock.patch.object(atomgit_grow.time, "sleep"):
+            lines = []
+            code = atomgit_grow.run(env={"ATOMGIT_COOKIE": COOKIE}, session_factory=factory, output=lines.append)
+        self.assertEqual(0, code)
+        self.assertEqual("OK", lines[-1]["result"])
+        self.assertEqual(4, len(factory.sessions[0].calls))
+
+    def test_invalid_json_failure_still_refreshes_cookie(self):
+        responses = [FakeResponse(None, status_code=200, text="<html>busy</html>")
+                     for _ in range(atomgit_grow.REQUEST_RETRIES)]
+        responses.append(FakeResponse({"access_token": "newacc", "refresh_token": "newref"}))
+        factory = factory_for(responses)
+        with unittest.mock.patch.object(atomgit_grow.time, "sleep"):
+            lines = []
+            code = atomgit_grow.run(env={"ATOMGIT_COOKIE": COOKIE}, session_factory=factory, output=lines.append)
+        self.assertEqual(1, code)
+        last = lines[-1]
+        self.assertEqual("INVALID_JSON", last["result"])
+        self.assertIn("content-type", last["message"])
+        self.assertTrue(last["refreshed"])
+        self.assertIn("GITCODE_ACCESS_TOKEN=newacc", last["new_cookie"])
 
     def test_refresh_replaces_both_tokens_in_cookie(self):
         # 给 refresh_token 提供有效的续期响应，验证新 token 替换进 cookie

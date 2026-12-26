@@ -118,6 +118,13 @@ def _headers(cookie: str, base_url: str, *, post: bool = False) -> dict[str, str
     return headers
 
 
+# 上游偶发返回 HTML 维护/限流页（HTTP 200 但非 JSON）或 5xx/429，属于瞬时故障，
+# 退避重试即可自愈，不应整档失败并触发告警。
+REQUEST_RETRIES = 3
+RETRY_DELAYS = (2, 6)
+RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
 def _request(
     session: requests.Session,
     method: str,
@@ -127,25 +134,48 @@ def _request(
     params: Optional[Mapping[str, Any]] = None,
     json_body: Optional[Mapping[str, Any]] = None,
 ) -> tuple[Any, int]:
-    try:
-        response = session.request(
-            method, url, headers=dict(headers), params=params,
-            json=dict(json_body or {}), timeout=REQUEST_TIMEOUT, allow_redirects=False,
-        )
-    except requests.RequestException as exc:
-        raise APIError("NETWORK_ERROR", "network request failed: %s" % exc) from exc
-    status_code = int(getattr(response, "status_code", 0) or 0)
-    if status_code in (401, 403):
-        raise APIError("AUTH_EXPIRED", "login expired (HTTP %d)" % status_code, http_status=status_code)
-    if status_code >= 400:
-        body_snippet = (getattr(response, "text", "") or "").strip().replace("\n", " ")[:200]
-        raise APIError("HTTP_ERROR", "HTTP %d: %s" % (status_code, body_snippet), http_status=status_code)
-    text = getattr(response, "text", "") or ""
-    try:
-        payload = response.json()
-    except ValueError:
-        raise APIError("INVALID_JSON", "response is not JSON", http_status=status_code)
-    return payload, status_code
+    last_exc: Optional[APIError] = None
+    for attempt in range(1, REQUEST_RETRIES + 1):
+        try:
+            response = session.request(
+                method, url, headers=dict(headers), params=params,
+                json=dict(json_body or {}), timeout=REQUEST_TIMEOUT, allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            last_exc = APIError("NETWORK_ERROR", "network request failed: %s" % exc)
+            if attempt < REQUEST_RETRIES:
+                time.sleep(RETRY_DELAYS[attempt - 1])
+                continue
+            raise last_exc from exc
+
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        if status_code in (401, 403):
+            raise APIError("AUTH_EXPIRED", "login expired (HTTP %d)" % status_code, http_status=status_code)
+        if status_code >= 400:
+            body_snippet = (getattr(response, "text", "") or "").strip().replace("\n", " ")[:200]
+            last_exc = APIError("HTTP_ERROR", "HTTP %d: %s" % (status_code, body_snippet), http_status=status_code)
+            if status_code in RETRYABLE_HTTP_STATUS and attempt < REQUEST_RETRIES:
+                time.sleep(RETRY_DELAYS[attempt - 1])
+                continue
+            raise last_exc
+
+        text = getattr(response, "text", "") or ""
+        try:
+            payload = response.json()
+        except ValueError:
+            snippet = text.strip().replace("\n", " ")[:200] or "empty"
+            ctype = (getattr(response, "headers", {}) or {}).get("Content-Type", "")
+            last_exc = APIError(
+                "INVALID_JSON",
+                "response is not JSON (content-type=%s, body=%s)" % (ctype or "unknown", snippet),
+                http_status=status_code,
+            )
+            if attempt < REQUEST_RETRIES:
+                time.sleep(RETRY_DELAYS[attempt - 1])
+                continue
+            raise last_exc
+        return payload, status_code
+    raise last_exc or APIError("UNKNOWN_ERROR", "request failed")
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -222,6 +252,24 @@ def refresh_token(session: requests.Session, cookie: str, base_url: str) -> tupl
     return "; ".join(parts), None
 
 
+def _append_refresh(
+    session: requests.Session,
+    cookie: str,
+    base_url: str,
+    result: dict[str, Any],
+) -> None:
+    """Attempt token refresh even when sign-in failed, so login state stays alive."""
+    try:
+        new_cookie, refresh_error = refresh_token(session, cookie, base_url)
+    except Exception as exc:  # noqa: BLE001
+        new_cookie, refresh_error = None, str(exc)
+    result["refreshed"] = bool(new_cookie)
+    if new_cookie:
+        result["new_cookie"] = new_cookie
+    else:
+        result["refresh_error"] = refresh_error
+
+
 def run(
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -240,7 +288,10 @@ def run(
         try:
             status = check_sign_status(session, cookie, base_url)
         except APIError as exc:
-            output({"provider": PROVIDER, "result": exc.result, "ok": False, "message": exc.message, "http_status": exc.http_status})
+            result = {"provider": PROVIDER, "result": exc.result, "ok": False,
+                      "message": exc.message, "http_status": exc.http_status}
+            _append_refresh(session, cookie, base_url, result)
+            output(result)
             return 2 if exc.result == "AUTH_EXPIRED" else 1
 
         already = bool(status.get("is_sign_in"))
@@ -254,7 +305,10 @@ def run(
                 signed = True
                 sign_msg = "signed in"
             except APIError as exc:
-                output({"provider": PROVIDER, "result": exc.result, "ok": False, "message": "sign-in failed: %s" % exc.message, "http_status": exc.http_status})
+                result = {"provider": PROVIDER, "result": exc.result, "ok": False,
+                          "message": "sign-in failed: %s" % exc.message, "http_status": exc.http_status}
+                _append_refresh(session, cookie, base_url, result)
+                output(result)
                 return 1
 
         unclaimed = None
@@ -273,15 +327,7 @@ def run(
             "sign_scores": status.get("scores"),
             "unclaimed": unclaimed,
         }
-
-        new_cookie, refresh_error = refresh_token(session, cookie, base_url)
-        if new_cookie:
-            result["refreshed"] = True
-            result["new_cookie"] = new_cookie
-        else:
-            result["refreshed"] = False
-            result["refresh_error"] = refresh_error
-
+        _append_refresh(session, cookie, base_url, result)
         output(result)
         return 0
     finally:

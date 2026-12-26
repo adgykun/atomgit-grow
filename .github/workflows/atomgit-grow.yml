@@ -65,6 +65,9 @@ jobs:
       - name: Run AtomGit grow
         id: grow
         if: steps.credentials.outputs.available == 'true'
+        # 上游偶发返回 HTML/5xx 属于瞬时故障：脚本内已退避重试 3 次，这里再补一档，
+        # 且不再因单次失败阻断后面的 UI 任务、每日任务、一键领奖与 AtomCode。
+        continue-on-error: true
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
           ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
@@ -73,6 +76,12 @@ jobs:
           set -o pipefail
           python atomgit_grow.py | tee atomgit-report.jsonl
           rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::签到首次失败 rc=${rc}，15 秒后重试一次"
+            sleep 15
+            python atomgit_grow.py | tee -a atomgit-report.jsonl
+            rc=${PIPESTATUS[0]}
+          fi
           if [ "$rc" -ne 0 ]; then
             detail=$(tail -n1 atomgit-report.jsonl 2>/dev/null || true)
             echo "::error title=AtomGit Grow::失败 rc=${rc} — ${detail:-无报告输出}"
@@ -281,10 +290,15 @@ jobs:
           if [ -z "$bad" ]; then echo "no anomaly"; exit 0; fi
           if [ -z "${FEISHU_WEBHOOK:-}" ]; then echo "::warning title=Feishu::FEISHU_WEBHOOK not set"; exit 0; fi
           fp=$(printf '%s' "$bad" | md5sum | cut -d' ' -f1)
+          day=$(TZ=Asia/Shanghai date +%Y-%m-%d)
           now=$(date -u +%s)
           if [ -f .alert-state.json ]; then
+            last_day=$(python3 -c "import json;print(json.load(open('.alert-state.json')).get('date',''))" 2>/dev/null || true)
             last_fp=$(python3 -c "import json;print(json.load(open('.alert-state.json')).get('fp',''))" 2>/dev/null || true)
             last_at=$(python3 -c "import json;print(json.load(open('.alert-state.json')).get('at',0))" 2>/dev/null || true)
+            if [ "$last_day" = "$day" ] && [ "$last_fp" = "$fp" ]; then
+              echo "same anomaly today, skip alert"; exit 0
+            fi
             if [ "$last_fp" = "$fp" ] && [ -n "${last_at:-}" ] && [ $((now - last_at)) -lt 28800 ]; then
               echo "same anomaly within 8h, skip alert"; exit 0
             fi
@@ -295,7 +309,7 @@ jobs:
           echo "feishu: $resp"
           case "$resp" in
             *'"code":0'*)
-              printf '{"fp":"%s","at":%s}' "$fp" "$now" > .alert-state.json
+              printf '{"fp":"%s","date":"%s","at":%s}' "$fp" "$day" "$now" > .alert-state.json
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add .alert-state.json && git commit -m "chore: alert state" && git push || echo "state push failed (non-fatal)"
