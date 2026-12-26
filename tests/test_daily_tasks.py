@@ -23,6 +23,24 @@ class DailyTasksTests(unittest.TestCase):
         self.assertEqual("https://web-api.atomgit.com/uc/api/v1/task/claim-all", req.call_args.args[2])
         self.assertEqual("web", req.call_args.kwargs["headers"]["X-Platform"])
 
+    def test_commit_daily_update_falls_back_to_put_when_file_exists(self):
+        calls = []
+
+        def fake_call(session, cookie, method, url, *, params=None, body=None):
+            calls.append((method, url))
+            if method == "GET":
+                return {"content": [{"id": 123, "default_branch": "main",
+                                     "name_with_namespace": "adgykun/demo"}]}
+            if method == "POST":
+                raise grow.APIError("HTTP_ERROR", "操作失败，因为daily-update.md已经存在")
+            return {"file_path": "daily-update.md"}
+
+        with patch.object(dt, "_call", side_effect=fake_call):
+            name = dt.commit_daily_update(None, COOKIE, "https://web-api.atomgit.com")
+        self.assertEqual("adgykun/demo", name)
+        self.assertEqual(["GET", "POST", "PUT"], [m for m, _ in calls])
+        self.assertTrue(calls[-1][1].endswith("/api/v2/projects/123/repository/files"))
+
     def test_run_prefers_claim_all_over_per_task_claim(self):
         tasks = {
             "daily-view-recommended": {"task_id": 59, "status": 0, "score": 10},

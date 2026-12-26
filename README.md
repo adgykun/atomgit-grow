@@ -37,7 +37,7 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 | 一键领取（与页面按钮一致） | POST | `/uc/api/v1/task/claim-all` |
 | 登录态续期 | POST | `/uc/api/v1/user/token/refresh?refresh_token=X` + `Authorization: Bearer <access>` |
 | 每日 Star | POST | `/api/v2/projects/{id}/star` |
-| 每日更新项目 | POST | `/api/v2/projects/{id}/repository/files`（提交 `daily-update.md`） |
+| 每日更新项目 | POST / PUT | `/api/v2/projects/{id}/repository/files`（新建 `daily-update.md`；已存在则 PUT 更新，避免重复运行 400） |
 
 > 所有成长中心请求需带 `X-Platform: web` 等头，缺了签到会 400。
 
@@ -56,8 +56,10 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 
 > 重放埋点属于伪造前端点击事件，风控风险高于真实点击；默认 B 失败才降级。
 > 本地实测：headless 三项均按 B 通道通过（`method: browser`）。
-> UI 点击完成后会立刻调用 `POST /uc/api/v1/task/claim-all`（页面「一键领取」），
-> `daily_tasks.py` 与 workflow 末尾也各兜底一次，杜绝任务停在「待领取」。
+> 推荐模块需等「TOP 1」渲染完成后再点，并校验 `/api/v1/report?event_id=PC_PageClick`
+> 且 `module_name="推荐_今日热门"` 确实发出；任务结算有数十秒延迟，脚本会等待结算后
+> 立刻调用 `POST /uc/api/v1/task/claim-all`（页面「一键领取」），未结算则重放兜底，
+> `daily_tasks.py` 与 workflow 末尾也各兜底一次，杜绝任务停在「待领取」或「去完成」。
 
 ### CANN 课程学习（cann_study.py）
 `cann-study-part`（每节 200 分，日上限 8 次，1 小时内结算）由 `cann_study.py` 完成：

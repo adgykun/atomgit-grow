@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
@@ -126,13 +127,38 @@ def commit_daily_update(session, cookie: str, base_url: str) -> str:
         raise grow.APIError("NO_REPO", "no repository owned by this account")
     repo = repos[0]
     stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
-    _call(session, cookie, "POST", base_url + COMMIT_PATH % int(repo["id"]), body={
+    body = {
         "file_path": "daily-update.md",
         "branch": repo.get("default_branch") or "main",
         "commit_message": "chore: daily update " + stamp,
         "content": "daily update %s\n" % stamp,
-    })
+    }
+    url = base_url + COMMIT_PATH % int(repo["id"])
+    try:
+        _call(session, cookie, "POST", url, body=body)
+    except grow.APIError as exc:
+        # POST 是「新建文件」：文件已存在会 400，此时改用 PUT 更新同一文件
+        if "已经存在" not in exc.message and "exist" not in exc.message.lower():
+            raise
+        _call(session, cookie, "PUT", url, body=body)
     return str(repo.get("name_with_namespace") or repo.get("name") or repo["id"])
+
+
+def wait_task_settled(session, cookie: str, base_url: str, name: str,
+                      *, timeout_s: int = 90) -> Optional[int]:
+    """等待任务从 2(未完成) 变为 0(待领) / 1(已完成)，平台结算有数十秒延迟。"""
+    deadline = time.time() + timeout_s
+    status = None
+    while time.time() < deadline:
+        try:
+            task = fetch_tasks(session, cookie, base_url).get(name) or {}
+            status = task.get("status")
+            if status != STATUS_TODO:
+                return status
+        except grow.APIError:
+            pass
+        time.sleep(5)
+    return status
 
 
 def run(*, env: Optional[Mapping[str, str]] = None) -> int:
@@ -166,6 +192,7 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
         if tasks.get(DAILY_UPDATE, {}).get("status") == STATUS_TODO:
             try:
                 actions["commit"] = commit_daily_update(session, cookie, base_url)
+                actions["commit_settled"] = wait_task_settled(session, cookie, base_url, DAILY_UPDATE)
             except grow.APIError as exc:
                 actions["commit_error"] = exc.message
         else:

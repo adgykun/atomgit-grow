@@ -112,10 +112,27 @@ def _first_title_in(module_text: str) -> Optional[str]:
     return None
 
 
+def _module_text(page, regex: str) -> str:
+    return page.evaluate(
+        """(rx) => {
+            const re = new RegExp(rx, 'i');
+            const nodes = [...document.querySelectorAll('div,section')]
+                .filter(el => re.test((el.innerText || '').slice(0, 200)));
+            if (!nodes.length) return '';
+            const node = nodes.sort((a, b) =>
+                (b.innerText || '').length - (a.innerText || '').length)[0];
+            node.scrollIntoView({block: 'center'});
+            return node.innerText || '';
+        }""",
+        regex,
+    )
+
+
 def browser_tasks(cookie: str, timeout_ms: int = 30000) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
     result: dict[str, Any] = {}
+    beacons: list[tuple[str, str]] = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
         context = browser.new_context(
@@ -127,6 +144,8 @@ def browser_tasks(cookie: str, timeout_ms: int = 30000) -> dict[str, Any]:
         context.add_cookies(_cookie_pairs(cookie))
         page = context.new_page()
         page.set_default_timeout(timeout_ms)
+        page.on("request", lambda req: beacons.append((req.url, req.post_data or ""))
+                if "/report" in req.url.lower() else None)
 
         def clear_guide() -> None:
             page.evaluate(
@@ -146,30 +165,27 @@ def browser_tasks(cookie: str, timeout_ms: int = 30000) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             result["share_error"] = str(exc)[:180]
 
-        # 2) 每日查看推荐
+        # 2) 每日查看推荐（等「今日热门」模块渲染完再点，并校验埋点确实发出）
         try:
             page.goto(RECOMMEND_URL, wait_until="domcontentloaded")
-            page.wait_for_timeout(4000)
+            page.wait_for_timeout(2000)
             clear_guide()
-            module_text = page.evaluate(
-                """(rx) => {
-                    const re = new RegExp(rx, 'i');
-                    const nodes = [...document.querySelectorAll('div,section')]
-                        .filter(el => re.test((el.innerText || '').slice(0, 200)));
-                    if (!nodes.length) return '';
-                    const node = nodes.sort((a, b) =>
-                        (b.innerText || '').length - (a.innerText || '').length)[0];
-                    node.scrollIntoView({block: 'center'});
-                    return node.innerText || '';
-                }""",
-                RECOMMEND_REGEX,
-            )
-            title = _first_title_in(module_text or "")
+            module_text = ""
+            for _ in range(20):
+                module_text = _module_text(page, RECOMMEND_REGEX) or ""
+                if "TOP 1" in module_text.upper():
+                    break
+                page.wait_for_timeout(500)
+            title = _first_title_in(module_text)
             if not title:
                 raise RuntimeError("recommend module title not found")
+            before = len(beacons)
             page.get_by_text(title, exact=True).first.click()
             page.wait_for_timeout(4000)
+            clicks = [body for url, body in beacons[before:]
+                      if "event_id=PC_PageClick" in url and "推荐_今日热门" in body]
             result["view"] = True
+            result["view_beacon"] = bool(clicks)
         except Exception as exc:  # noqa: BLE001
             result["view_error"] = str(exc)[:180]
 
@@ -278,7 +294,8 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     # 逐项判定，浏览器没成功就走埋点重放
     ok_share = bool(browser_result.get("share"))
     ok_atomcode = bool(browser_result.get("atomcode"))
-    ok_view = bool(browser_result.get("view"))
+    # 点击成功还不够：必须确认「推荐_今日热门」的 PC_PageClick 埋点真的发出
+    ok_view = bool(browser_result.get("view")) and bool(browser_result.get("view_beacon"))
     ok_cann = bool(browser_result.get("cann"))
 
     if "share" in todo and not ok_share:
@@ -307,6 +324,20 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
             report["method"]["cann"] = "browser"
         else:
             report["method"]["cann"] = "unavailable"  # 只有真实浏览才能计数
+
+    # 平台结算有数十秒延迟：等任务真正变成「待领取」再一键领取，避免跨档才领
+    if "view" in todo and ok_view:
+        from daily_tasks import wait_task_settled
+        session = requests.Session()
+        try:
+            base = grow.resolve_base_url(None)
+            if wait_task_settled(session, cookie, base, "daily-view-recommended", timeout_s=60) == 2:
+                ok_view = replay_view(cookie)
+                report["method"]["view"] = "replay" if ok_view else "failed"
+                if ok_view:
+                    wait_task_settled(session, cookie, base, "daily-view-recommended", timeout_s=60)
+        finally:
+            session.close()
 
     try:
         if claim_unclaimed(cookie):
