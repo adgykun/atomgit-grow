@@ -5,97 +5,45 @@ permissions:
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: |
-          python -m pip install -q -r requirements.txt
-          python -m pip install -q playwright
-          python -m playwright install chromium
-      - name: Diagnose view + commit
+      - run: python -m pip install -q -r requirements.txt
+      - name: Probe update file API
         env:
           ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
           ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
         run: |
           python - <<'PY'
-          import os, re, json, requests
+          import os, requests
           import atomgit_grow as grow
           from daily_tasks import normalize_cookie, _headers, fetch_tasks
-          from ui_tasks import _cookie_pairs, _first_title_in, RECOMMEND_REGEX
-          from playwright.sync_api import sync_playwright
-
           cookie = normalize_cookie(grow.load_cookie(os.environ))
           base = grow.resolve_base_url(None)
           s = requests.Session()
-          t = fetch_tasks(s, cookie, base)
-          print('DIAGFIX: before view=%s commit=%s' % (
-              t.get('daily-view-recommended', {}).get('status'),
-              t.get('daily-update-project', {}).get('status')))
-
-          # 1) 探测项目文件接口
           mine = s.get(base + '/api/v2/projects/user/projects', headers=_headers(cookie),
                        params={'page': 1, 'per_page': 1}, timeout=30).json()
           repo = (mine or {}).get('content', [{}])[0]
-          rid = repo.get('id')
-          br = repo.get('default_branch') or 'main'
-          print('DIAGFIX: repo=%s id=%s branch=%s' % (repo.get('name_with_namespace'), rid, br))
-          for method, path, params in [
-              ('GET', f'/api/v2/projects/{rid}/repository/files', {'file_path': 'daily-update.md', 'ref': br}),
-              ('GET', f'/api/v2/projects/{rid}/repository/tree', {'ref': br, 'per_page': 10}),
+          rid, br = repo['id'], repo.get('default_branch') or 'main'
+          body = {'file_path': 'daily-update.md', 'branch': br,
+                  'commit_message': 'chore: daily update probe',
+                  'content': 'daily update probe\n'}
+          for method, path, payload in [
+              ('PUT', f'/api/v2/projects/{rid}/repository/files', body),
+              ('PUT', f'/api/v2/projects/{rid}/repository/files/daily-update.md', body),
+              ('POST', f'/api/v2/projects/{rid}/repository/files', dict(body, sha='111c7c692394bcc7ae0b73e35e6e55fd13d4cf6e')),
           ]:
               try:
-                  r = s.request(method, base + path, headers=_headers(cookie), params=params, timeout=30)
-                  print('DIAGFIX: FILE', method, path, '->', r.status_code, r.text[:400])
+                  r = s.request(method, base + path, headers=_headers(cookie, post=True), json=payload, timeout=30)
+                  print('DIAGPUT:', method, path, '->', r.status_code, r.text[:500])
+                  if r.status_code < 300:
+                      break
               except Exception as e:
-                  print('DIAGFIX: FILE ERR', method, path, str(e)[:200])
-          s.close()
-
-          # 2) 抓推荐页真实埋点
-          with sync_playwright() as pw:
-              browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
-              ctx = browser.new_context(user_agent=grow.USER_AGENT, locale='zh-CN',
-                                        permissions=['clipboard-read', 'clipboard-write'])
-              ctx.add_cookies(_cookie_pairs(cookie))
-              page = ctx.new_page()
-              page.set_default_timeout(30000)
-              reports = []
-              def on_req(req):
-                  if 'report' in req.url.lower():
-                      reports.append((req.method, req.url[:400], (req.post_data or '')[:1000]))
-              page.on('request', on_req)
-              page.goto('https://atomgit.com/?p=seo', wait_until='domcontentloaded')
-              page.wait_for_timeout(5000)
-              module_text = page.evaluate('''(rx) => {
-                  const re = new RegExp(rx, 'i');
-                  const nodes = [...document.querySelectorAll('div,section')]
-                      .filter(el => re.test((el.innerText || '').slice(0, 200)));
-                  if (!nodes.length) return '';
-                  const node = nodes.sort((a,b) => (b.innerText||'').length - (a.innerText||'').length)[0];
-                  node.scrollIntoView({block: 'center'});
-                  return node.innerText || '';
-              }''', RECOMMEND_REGEX)
-              print('DIAGFIX: module_text=', (module_text or '')[:600].replace('\n', ' | '))
-              title = _first_title_in(module_text or '')
-              print('DIAGFIX: title=', repr(title))
-              if title:
-                  loc = page.get_by_text(title, exact=True)
-                  print('DIAGFIX: matches=', loc.count())
-                  loc.first.click()
-                  page.wait_for_timeout(5000)
-                  print('DIAGFIX: after click url=', page.url)
-              print('DIAGFIX: reports=', len(reports))
-              for x in reports:
-                  print('DIAGFIX: REPORT', repr(x))
-              ctx.close()
-              browser.close()
-
-          s = requests.Session()
-          t2 = fetch_tasks(s, cookie, base)
-          print('DIAGFIX: after view=%s commit=%s' % (
-              t2.get('daily-view-recommended', {}).get('status'),
-              t2.get('daily-update-project', {}).get('status')))
+                  print('DIAGPUT ERR:', method, path, str(e)[:200])
+          t = fetch_tasks(s, cookie, base)
+          print('DIAGPUT: daily-update-project status=', t.get('daily-update-project', {}).get('status'))
           s.close()
           PY
