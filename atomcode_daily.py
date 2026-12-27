@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 import atomgit_grow as grow
+import codingplan
 from daily_tasks import claim_task, fetch_tasks, normalize_cookie
 
 TASK_NAME = "month-use-atomcode"
@@ -302,12 +303,39 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
 
     task = tasks.get(TASK_NAME)
     report: dict[str, Any] = {"provider": grow.PROVIDER, "task": "atomcode"}
+
+    # 精确感知 CodingPlan 7 天到期点（秒级），替代页面文本正则；
+    # 若本档恰好落在到期前 15 分钟内，就在 runner 内守候到过期后 5 秒再 login，
+    # 让自动领取紧贴 expires_at，避免提前领（不延长）或空等下一档 cron。
+    usage = codingplan.fetch_usage(cookie)
+    report["codingplan"] = usage
+    report["codingplan_assessment"] = codingplan.assess(usage)
+    if not usage.get("error"):
+        old_claimed = usage.get("claimed_at")
+        if codingplan.wait_for_expiry(usage):
+            log("waited until CodingPlan expiry; re-reading usage")
+            report["codingplan_wait"] = True
+            usage = codingplan.fetch_usage(cookie)
+            report["codingplan_after_wait"] = usage
+        report["codingplan_assessment"] = codingplan.assess(usage)
+    else:
+        old_claimed = None
+
+    def confirm_renewal() -> None:
+        after = codingplan.wait_for_settled_claim(cookie, old_claimed)
+        report["codingplan_renewal"] = {
+            "renewed": after["renewed"],
+            "claimed_at": after["claimed_at"],
+            "expires_at": after["expires_at"],
+        }
+
     if task is None:
         # 成长任务已领：CodingPlan 是 7 天窗口，但按天尝试一次，避免漏窗口
         state = load_state()
-        remain = codingplan_remaining(cookie)
+        remain = usage.get("remaining_days") if not usage.get("error") else codingplan_remaining(cookie)
         report["codingplan_remaining"] = remain
-        if state.get("last_attempt") == today_tag() and state.get("last_chat") == 0:
+        if state.get("last_attempt") == today_tag() and state.get("last_chat") == 0 \
+                and not report["codingplan_assessment"].get("needs_renew"):
             report.update({"result": "SKIP", "ok": True,
                            "message": "already attempted today, remaining=%s/7d" % remain})
             grow.emit(report)
@@ -331,17 +359,20 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
         report["binary"] = binary
         report["cli_version"] = binary_version(binary)
         report["status"] = status_info(binary)
-        if not is_logged_in(binary):
+        # 全新 runner 本地必然未登录；即便已登录，只要 CodingPlan 已过期也强制 login 触发自动重领
+        if not is_logged_in(binary) or report["codingplan_assessment"].get("needs_renew"):
             report["login"] = login(binary, cookie)
             if not report["login"].get("logged_in"):
                 report.update({"result": "LOGIN_FAILED", "ok": False})
                 grow.emit(report)
                 return 1
+            confirm_renewal()
         prompt = str(values.get("ATOMCODE_PROMPT") or DEFAULT_PROMPT)
         report["chat"] = chat(binary, prompt)
         if report["chat"].get("rc") != 0 and "relative URL without a base" in (report["chat"].get("stderr") or ""):
             log("chat failed due to missing base URL; re-login and retry once")
             report["relogin"] = login(binary, cookie)
+            confirm_renewal()
             report["chat"] = chat(binary, prompt)
         save_state({"last_attempt": today_tag(), "last_chat": report["chat"].get("rc")})
         report.update({"result": "OK", "ok": report["chat"].get("rc") == 0})

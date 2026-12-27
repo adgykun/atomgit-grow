@@ -80,19 +80,30 @@ AtomGit（atomgit.com，原 GitCode）开发者成长中心的每日/周期任�
 3. `atomcode login` 打印 `https://acs.atomgit.com/s/<id>`，Playwright 带 cookie 点 **Authorize**；**等 login 进程自行退出并确认 `codingplan_status=available`** 后才继续——过早 kill 会导致 CodingPlan 模型配置（base_url）未落盘，对话报 `relative URL without a base`；
 4. `atomcode -p "..."` 跑一次 headless 对话（失败退避重试 3 次；若仍报缺 base URL 则重新登录自愈；stderr 与 `status` 均写入报告便于排查）。
 
-> CodingPlan 是 **7 天一轮**：有效期内重复领取不会延长（实测仍显示 `3d / 7d remaining`），到期后第一次运行才会重新领取。
+> CodingPlan 是 **7 天一轮**：有效期内重复 `atomcode login` 不会延长，过期后第一次 login 会自动领取新 7 天。
 > 30 天的 Lite / Pro 档位是**积分兑换**（Lite 2,990 分、Pro 4,990 分），不是免费；`Limited Time Free` 只是文案。
 
-> 到期时间的精度：平台只标到**日期**——`atomcode status --json` 里是 `"expires_at":"2026-12-27"`，CLI 也只显示 `expires 2026-12-27 (3d / 7d remaining)`，没有小时。
-> 想精确到小时只能按领取时刻推算：页面上的 `Claimed 2026-12-20 13:05:28` 是秒级，+7×24h ≈ **12-27 13:05:28**。
-> 后端时间本身是秒级的（同一份 JSON 里配额窗口 `"resets_at":"2026-12-24T12:05:28"`），只是套餐到期字段被截成了日期。
-> 续接方式（刻意选择）：所有任务统一按 2 小时一档跑，到期后最迟 2 小时内补领，不单独加密 cron，也不另设到期日专用排期。
+### CodingPlan 到期续接（codingplan.py + codingplan_watch.py）
+
+`GET https://web-api.atomgit.com/widget/api/v1/token_usage/codingplan_token_usage` 直接返回**秒级**
+`claimed_at` / `expires_at` / `status`，以及 5 小时限流窗口 `reset_at` / `calls_used` / `call_limit`（300 次/5h）。
+
+* 5 小时窗口只是用量限流，本仓库每 2 小时最多 1 次对话、实测用量 0%，**不需要卡窗口**；
+* 真正要对齐的是 **7 天到期点**。GitHub cron 免费版是 best-effort（随机延迟甚至丢档），
+  且 runner 冷启动 + Playwright/CLI 需要几十秒，无法保证零空窗；尽最大可能用三层把空窗压到最小：
+  1. `atomcode_daily.py` 每档先查秒级 `expires_at`：若距到期 ≤ 15 分钟，在 runner 内守候到
+     `expires_at + 5s` 再 login 续领；login 后轮询确认 `claimed_at` 刷新，结果写入报告；
+  2. `codingplan-watch.yml` 每 30 分钟轻查一次 API（约 15 秒，不装浏览器/CLI）：
+     距到期 ≤ 10 分钟时守候到到期点、已过期时立刻用 `workflow_dispatch`（不受 schedule 延迟影响）
+     触发主 workflow 补领；同一轮过期 30 分钟内不重复触发；
+  3. 过期超过 90 分钟仍未续上，按北京时间自然日推一条飞书，状态记在 `.codingplan-watch.json`。
 
 ## 定时任务
 
 workflow `atomgit-grow` 用 `cron: '0 */2 * * *'`（每 2 小时一档，共 **12 档/天**）对抗 GitHub 免费版 schedule 3~7 小时的随机延迟；
 每一步都先查状态，已完成/已跑过就跳过，全完成时整档空跑。
 
+- 另配 `codingplan-watch`（`*/30 * * * *`）轻量盯 CodingPlan 到期点，到期窗口内用 `workflow_dispatch` 补触发；
 - 并发组固定、不取消：cron 与手动触发不会双跑；
 - 超时：job 120 分钟，CANN 步骤 60 分钟，AtomCode 步骤 20 分钟；
 - 绝大多数步骤带 `continue-on-error`，单步失败不会中断后续任务，但**会被飞书告警捕获**。

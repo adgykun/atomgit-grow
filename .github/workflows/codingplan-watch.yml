@@ -1,0 +1,47 @@
+name: CodingPlan Watch
+
+# 轻量到期守卫：每 30 分钟只查一次秒级 expires_at（约 15 秒，不装 Playwright/CLI）。
+# 到期窗口内用 workflow_dispatch 立即触发主 workflow 续领，绕过 GitHub schedule 随机延迟；
+# 过期超过 90 分钟仍未续上则按日推一条飞书。
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: codingplan-watch
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TZ: Asia/Shanghai
+      PYTHONUTF8: "1"
+      # 用 PAT 触发 workflow_dispatch：GITHUB_TOKEN 触发的事件不会启动新 workflow
+      GH_TOKEN: ${{ secrets.GH_PAT_WRITE }}
+      ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+      ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+      FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check CodingPlan expiry
+        if: env.ATOMGIT_COOKIE != '' || env.ATOMGIT_COOKIE_FILE != ''
+        run: python codingplan_watch.py | tee codingplan-watch.jsonl
+
+      - name: Commit watch state
+        if: always()
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .codingplan-watch.json 2>/dev/null || true
+          if git diff --staged --quiet; then exit 0; fi
+          git commit -m "chore: update codingplan watch state [skip ci]"
+          git push || echo "state push failed (non-fatal)"
