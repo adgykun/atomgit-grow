@@ -88,11 +88,22 @@ jobs:
           fi
           exit "$rc"
 
+      # 缓存 Chromium 浏览器本体（~150MB）：每档原本都要从 cdn.playwright.dev
+      # 重新下载 Chrome/Headless Shell/FFmpeg，是整档最耗时的一段。
+      # key 绑定实际 playwright 版本，升级后自动重建，不叠加旧版本缓存。
+      - name: Detect Playwright version
+        id: pwver
+        run: echo "version=$(python -m playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.pwver.outputs.version }}
+
       - name: Install Playwright Chromium
         if: steps.credentials.outputs.available == 'true'
-        run: |
-          python -m pip install playwright
-          python -m playwright install --with-deps chromium
+        run: python -m playwright install --with-deps chromium
 
       - name: Run UI tasks (browser first, beacon fallback)
         id: ui
