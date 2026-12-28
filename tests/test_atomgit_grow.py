@@ -113,6 +113,33 @@ class AtomGitGrowTests(unittest.TestCase):
         self.assertEqual("POST", method)
         self.assertTrue(url.endswith(atomgit_grow.SIGN_IN_PATH))
 
+    def test_duplicate_sign_in_400_is_treated_as_success(self):
+        dup = FakeResponse(
+            {"error_code": 400, "error_code_name": "BAD_REQUEST",
+             "error_message": "今日已签到，明天记得来签到哦。"},
+            status_code=400,
+            text='{"error_code":400,"error_code_name":"BAD_REQUEST","error_message":"今日已签到，明天记得来签到哦。"}',
+        )
+        factory = factory_for([
+            FakeResponse({"is_sign_in": False, "scores": [6]}),          # sign_status 滞后
+            dup,                                                         # sign-in 报今日已签到
+            FakeResponse({}),                                            # unclaimed
+            FakeResponse({"access_token": "newacc", "refresh_token": "newref"}),  # refresh
+        ])
+        lines = []
+        code = atomgit_grow.run(
+            env={"ATOMGIT_COOKIE": COOKIE},
+            session_factory=factory,
+            output=lines.append,
+        )
+        self.assertEqual(0, code)
+        last = lines[-1]
+        self.assertEqual("OK", last["result"])
+        self.assertTrue(last["ok"])
+        self.assertTrue(last["already_signed"])
+        self.assertFalse(last["signed"])
+        self.assertTrue(last["refreshed"])
+
     def test_auth_expired_returns_exit_two(self):
         factory = factory_for([FakeResponse({"error": "x"}, status_code=401)])
         lines = []

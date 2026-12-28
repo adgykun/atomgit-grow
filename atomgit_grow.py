@@ -270,6 +270,16 @@ def _append_refresh(
         result["refresh_error"] = refresh_error
 
 
+ALREADY_SIGNED_MARKERS = ("今日已签到", "已经签到", "已签到", "already signed in",
+                          "\\u4eca\\u65e5\\u5df2\\u7b7e\\u5230")
+
+
+def is_already_signed_error(exc: APIError) -> bool:
+    """服务端在 sign-in 接口返回「今日已签到」：状态查询与签到接口竞态，业务上已成功。"""
+    msg = exc.message or ""
+    return any(marker in msg for marker in ALREADY_SIGNED_MARKERS)
+
+
 def run(
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -305,11 +315,18 @@ def run(
                 signed = True
                 sign_msg = "signed in"
             except APIError as exc:
-                result = {"provider": PROVIDER, "result": exc.result, "ok": False,
-                          "message": "sign-in failed: %s" % exc.message, "http_status": exc.http_status}
-                _append_refresh(session, cookie, base_url, result)
-                output(result)
-                return 1
+                # check_sign_status 报未签到、do_sign_in 却回「今日已签到」：
+                # 上游状态缓存竞态，实际业务已成功，不能当异常推飞书。
+                if is_already_signed_error(exc):
+                    already = True
+                    signed = False
+                    sign_msg = "already signed in today (server reported duplicate sign-in)"
+                else:
+                    result = {"provider": PROVIDER, "result": exc.result, "ok": False,
+                              "message": "sign-in failed: %s" % exc.message, "http_status": exc.http_status}
+                    _append_refresh(session, cookie, base_url, result)
+                    output(result)
+                    return 1
 
         unclaimed = None
         try:
