@@ -327,3 +327,12 @@ jobs:
               ;;
             *) echo "::warning title=Feishu::alert send failed" ;;
           esac
+
+      - name: Report credits expiry to dashboard
+        if: always()
+        env:
+          CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/adgykun/credits-dashboard/main/report_credits.py -o /tmp/report_credits.py
+          python3 -c "import requests" 2>/dev/null || python3 -m pip install -q requests
+          python3 /tmp/report_credits.py --platform atomgit-grow
