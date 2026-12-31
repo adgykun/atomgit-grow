@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """CodingPlan 轻量到期守卫（纯 API，不需 Playwright/CLI）。
 
-每 30 分钟查一次秒级 expires_at：
+每 10 分钟查一次秒级 expires_at 与 5 小时窗口额度：
 * 距到期 <= 10 分钟：在 runner 内守候到 expires_at + 5s，再用 workflow_dispatch
   立刻触发主 workflow（dispatch 不受 GitHub schedule 随机延迟影响），让续领紧贴到期点；
 * 已过期：立刻用 workflow_dispatch 触发主 workflow 补跑（同一轮过期 30 分钟内不重复触发）；
 * 过期超过 90 分钟仍未续上：按北京时间自然日推一条飞书，避免静默断档。
+* 状态文件只在关键字段变化时写盘/提交（避免每 10 分钟一个空 commit）；
+  同一轮里顺带调用 report_credits.py --atomgit-quota 刷新看板额度（带去重）。
 """
 
 from __future__ import annotations
@@ -73,6 +75,7 @@ def main() -> int:
     cookie = normalize_cookie(grow.load_cookie())
     usage = codingplan.fetch_usage(cookie)
     state = load_state()
+    prev_core = {k: v for k, v in state.items() if k != "checked_at"}
     report: dict[str, Any] = {"task": "codingplan-watch", "codingplan": usage}
     if usage.get("error"):
         report.update({"action": "api_error", "ok": False})
@@ -125,7 +128,9 @@ def main() -> int:
     state["claimed_at"] = claimed
     state["expires_at"] = expires
     state["checked_at"] = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-    save_state(state)
+    core = {k: v for k, v in state.items() if k != "checked_at"}
+    if core != prev_core or not os.path.exists(STATE_FILE):
+        save_state(state)
     report.update({"action": action, "ok": True, "state": state})
     grow.emit(report)
     return 0
