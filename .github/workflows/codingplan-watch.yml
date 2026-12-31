@@ -1,11 +1,11 @@
 name: CodingPlan Watch
 
-# 轻量到期守卫：每 30 分钟只查一次秒级 expires_at（约 15 秒，不装 Playwright/CLI）。
+# 轻量到期守卫 + 看板额度刷新：每 10 分钟查一次秒级 expires_at 与 5 小时窗口额度（约 15 秒）。
 # 到期窗口内用 workflow_dispatch 立即触发主 workflow 续领，绕过 GitHub schedule 随机延迟；
 # 过期超过 90 分钟仍未续上则按日推一条飞书。
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -19,7 +19,7 @@ permissions:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       TZ: Asia/Shanghai
       PYTHONUTF8: "1"
@@ -27,9 +27,19 @@ jobs:
       GH_TOKEN: ${{ secrets.GH_PAT_WRITE }}
       ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
       ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+      CREDITS_DASHBOARD_TOKEN: ${{ secrets.CREDITS_DASHBOARD_TOKEN }}
       FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
     steps:
       - uses: actions/checkout@v4
+
+      # 10 分钟一次刷新看板上的 5 小时窗口已用次数 / 重置时间；
+      # 数据无变化时脚本内部跳过写入（最多每小时刷一次心跳），不会产生空 commit。
+      - name: Refresh dashboard 5h quota
+        if: env.ATOMGIT_COOKIE != '' || env.ATOMGIT_COOKIE_FILE != ''
+        continue-on-error: true
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/adgykun/credits-dashboard/main/report_credits.py -o /tmp/report_credits.py
+          python3 /tmp/report_credits.py --atomgit-quota
 
       - name: Check CodingPlan expiry
         if: env.ATOMGIT_COOKIE != '' || env.ATOMGIT_COOKIE_FILE != ''
