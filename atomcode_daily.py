@@ -184,6 +184,20 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
         )
         page.wait_for_timeout(4000)
         authorized = "success" in page.url or "Successful" in (page.content() or "")
+        # 诊断：授权页没出现 Authorize 按钮时，记录页面实际内容，便于判断是登录态失效还是页面改版。
+        try:
+            debug = {
+                "final_url": page.url[:300],
+                "title": (page.title() or "")[:200],
+                "text": re.sub(r"\s+", " ", page.inner_text("body") or "")[:700],
+                "buttons": page.evaluate(
+                    "() => [...document.querySelectorAll('button,a')].slice(0,12)"
+                    ".map(el => ((el.innerText||el.getAttribute('aria-label')||'').trim()).slice(0,40))"
+                ),
+                "password_input": page.evaluate("() => !!document.querySelector('input[type=password]')"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            debug = {"debug_error": str(exc)[:120]}
         context.close()
         browser.close()
 
@@ -208,7 +222,7 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
     return {"url": url, "button": clicked, "authorized": authorized, "logged_in": logged,
-            "status": status_info(binary)}
+            "page": debug, "status": status_info(binary)}
 
 
 def chat(binary: str, prompt: str, *, timeout_s: int = 120, attempts: int = 3) -> dict[str, Any]:
