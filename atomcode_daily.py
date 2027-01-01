@@ -33,6 +33,11 @@ import codingplan
 from daily_tasks import claim_task, fetch_tasks, normalize_cookie
 
 TASK_NAME = "month-use-atomcode"
+# 对话发出后服务端结算的宽限时间：超过该小时数仍“未完成”视为结算卡住，告警人工介入。
+OVERDUE_HOURS = 24
+# chat 后回查结算的等待窗口
+SETTLE_WAIT_SECONDS = 240
+SETTLE_POLL_INTERVAL = 30
 CODINGPLAN_URL = "https://atomgit.com/?tn=atomcode-coding-plan"
 REMAIN_RE = re.compile(r"Remaining\s*\n?\s*(\d+)\s*/\s*7\s*days")
 INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
@@ -326,6 +331,24 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
     task = tasks.get(TASK_NAME)
     report: dict[str, Any] = {"provider": grow.PROVIDER, "task": "atomcode"}
 
+    # ---- 月度任务结算跟踪 ----
+    # status 含义：0=已完成待领取，1=已领取，2=未完成。task 不在列表 = 已领取/不存在。
+    # 只要本任务是“未完成”，就记下首次发现时间（monthly_pending_since）；
+    # 对话发出后服务端结算可能延迟，这里持续跟踪，超过 OVERDUE_HOURS 仍未结算则判失败告警。
+    state = load_state()
+    if task is not None and task.get("status") == 2:
+        state.setdefault("monthly_pending_since", int(time.time()))
+    else:
+        state.pop("monthly_pending_since", None)
+    save_state(state)
+    if task is not None and task.get("status") == 2:
+        since = state.get("monthly_pending_since")
+        if since:
+            hours = (time.time() - since) / 3600.0
+            report["monthly_pending_hours"] = round(hours, 1)
+            if hours >= OVERDUE_HOURS:
+                report["monthly_overdue"] = True
+
     # 精确感知 CodingPlan 7 天到期点（秒级），替代页面文本正则；
     # 若本档恰好落在到期前 15 分钟内，就在 runner 内守候到过期后 5 秒再 login，
     # 让自动领取紧贴 expires_at，避免提前领（不延长）或空等下一档 cron。
@@ -396,13 +419,48 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
             report["relogin"] = login(binary, cookie)
             confirm_renewal()
             report["chat"] = chat(binary, prompt)
-        save_state({"last_attempt": today_tag(), "last_chat": report["chat"].get("rc")})
+        st = load_state()
+        st.update({"last_attempt": today_tag(), "last_chat": report["chat"].get("rc")})
+        # 对话成功后回查月度任务是否已结算（服务端结算可能延迟几分钟到几小时）；
+        # 结算成“待领取”就直接领取掉。
+        if report["chat"].get("rc") == 0 and task is not None and task.get("status") == 2:
+            settled = False
+            deadline = time.time() + SETTLE_WAIT_SECONDS
+            while time.time() < deadline:
+                time.sleep(SETTLE_POLL_INTERVAL)
+                try:
+                    s2 = requests.Session()
+                    t2 = fetch_tasks(s2, cookie, base_url).get(TASK_NAME)
+                    s2.close()
+                except Exception:  # noqa: BLE001
+                    continue
+                if t2 is None or t2.get("status") != 2:
+                    settled = True
+                    if t2 is not None and t2.get("status") == 0:
+                        try:
+                            s3 = requests.Session()
+                            claim_task(s3, cookie, base_url, int(t2["task_id"]))
+                            s3.close()
+                            report["monthly_claim_after_chat"] = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    break
+            report["monthly_settled"] = settled
+            if settled:
+                st.pop("monthly_pending_since", None)
+            else:
+                st.setdefault("monthly_pending_since", int(time.time()))
+                report["monthly_settlement_note"] = "chat sent but task not settled yet; will re-check next run"
+        save_state(st)
         report.update({"result": "OK", "ok": report["chat"].get("rc") == 0})
     except Exception as exc:  # noqa: BLE001
         report.update({"result": "ERROR", "ok": False, "message": str(exc)[:200]})
         grow.emit(report)
         return 1
     grow.emit(report)
+    if report.get("monthly_overdue"):
+        log("monthly task unsettled for >= %sh; report failure for alert" % OVERDUE_HOURS)
+        return 1
     return 0 if report.get("ok") else 1
 
 
