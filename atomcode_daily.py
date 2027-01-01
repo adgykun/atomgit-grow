@@ -38,6 +38,11 @@ OVERDUE_HOURS = 24
 # chat 后回查结算的等待窗口
 SETTLE_WAIT_SECONDS = 240
 SETTLE_POLL_INTERVAL = 30
+# 网页工作台会话使用的提示词与 UA
+WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+WEB_PROMPT = "你好，请用一句话介绍一下你自己。"
+DASHBOARD_URL = "https://atomgit.com/dashboard/atomcode"
 CODINGPLAN_URL = "https://atomgit.com/?tn=atomcode-coding-plan"
 REMAIN_RE = re.compile(r"Remaining\s*\n?\s*(\d+)\s*/\s*7\s*days")
 INSTALL_URL = "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh"
@@ -236,6 +241,58 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
             pass
     return {"url": url, "button": clicked, "authorized": authorized, "logged_in": logged,
             "page": debug, "status": status_info(binary)}
+
+
+def web_conversation(cookie: str, prompt: str = WEB_PROMPT) -> dict[str, Any]:
+    """在 AtomCode 网页工作台（atomgit.com/dashboard/atomcode）发一条完整会话。
+
+    2027-01-01 实测：月度任务 month-use-atomcode 的结算判定是【网页工作台的完整会话】，
+    CLI 对话（rc=0）不会结算（2026-12-24 起 CLI 对话一直未结算）。
+    会话必须等 agent 回复完成后再关闭浏览器——提前退出会被服务端当作未完成丢弃。
+    """
+    from playwright.sync_api import sync_playwright
+
+    jar = []
+    for chunk in cookie.split(";"):
+        chunk = chunk.strip()
+        if chunk and "=" in chunk:
+            name, value = chunk.split("=", 1)
+            jar.append({"name": name, "value": value, "domain": ".atomgit.com", "path": "/"})
+    result: dict[str, Any] = {"sent": False, "finished": False}
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = browser.new_context(user_agent=WEB_UA, locale="zh-CN")
+            context.add_cookies(jar)
+            page = context.new_page()
+            try:
+                page.goto(DASHBOARD_URL, wait_until="networkidle", timeout=60000)
+                page.wait_for_timeout(3500)
+                new_btn = page.query_selector("text=新对话")
+                if new_btn:
+                    new_btn.click()
+                    page.wait_for_timeout(1500)
+                box = page.query_selector("textarea")
+                if not box or not box.is_visible():
+                    result["error"] = "textarea not found"
+                    return result
+                box.click()
+                box.fill(prompt)
+                page.keyboard.press("Enter")
+                result["sent"] = True
+                deadline = time.time() + 300
+                while time.time() < deadline:
+                    page.wait_for_timeout(5000)
+                    body = re.sub(r"\s+", " ", page.inner_text("body") or "")
+                    if "执行中" not in body:
+                        result["finished"] = True
+                        break
+                result["waited_s"] = int(300 - max(0, deadline - time.time()))
+            finally:
+                browser.close()
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)[:200]
+    return result
 
 
 def chat(binary: str, prompt: str, *, timeout_s: int = 120, attempts: int = 3) -> dict[str, Any]:
@@ -445,6 +502,31 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
                         except Exception:  # noqa: BLE001
                             pass
                     break
+            if not settled:
+                # CLI 对话不参与结算判定：补发一条网页工作台完整会话（2027-01-01 实测有效）
+                wc = web_conversation(cookie, WEB_PROMPT)
+                report["web_conversation"] = wc
+                if wc.get("finished"):
+                    deadline2 = time.time() + SETTLE_WAIT_SECONDS
+                    while time.time() < deadline2:
+                        time.sleep(SETTLE_POLL_INTERVAL)
+                        try:
+                            s2 = requests.Session()
+                            t2 = fetch_tasks(s2, cookie, base_url).get(TASK_NAME)
+                            s2.close()
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if t2 is None or t2.get("status") != 2:
+                            settled = True
+                            if t2 is not None and t2.get("status") == 0:
+                                try:
+                                    s3 = requests.Session()
+                                    claim_task(s3, cookie, base_url, int(t2["task_id"]))
+                                    s3.close()
+                                    report["monthly_claim_after_chat"] = True
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            break
             report["monthly_settled"] = settled
             if settled:
                 st.pop("monthly_pending_since", None)
