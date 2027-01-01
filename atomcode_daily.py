@@ -171,6 +171,14 @@ def login(binary: str, cookie: str, *, timeout_s: int = 180) -> dict[str, Any]:
         context = browser.new_context(user_agent=grow.USER_AGENT, locale="zh-CN")
         context.add_cookies(cookies)
         page = context.new_page()
+        # 2026-12-31 起，直接用 cookie 打开 acs 授权链接会被重定向到 atomgit.com/login；
+        # 先在同一个浏览器上下文里访问一次首页（已登录），让站点建立会话/下发 cookie，
+        # 再打开授权链接就能正常进入“授权 AtomCode”页面。
+        try:
+            page.goto("https://atomgit.com/", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+        except Exception as exc:  # noqa: BLE001
+            print("warm-up homepage failed: %s" % str(exc)[:120])
         page.goto(url, wait_until="domcontentloaded")
         page.wait_for_timeout(4000)
         clicked = page.evaluate(
