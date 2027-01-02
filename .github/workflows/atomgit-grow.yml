@@ -167,6 +167,36 @@ jobs:
           set -o pipefail
           python atomcode_daily.py | tee -a atomgit-report.jsonl
 
+      - name: Run CANN study section (200 CANN points per section, daily cap 8)
+        id: cannstudy
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        timeout-minutes: 50
+        env:
+          ATOMGIT_COOKIE: ${{ secrets.ATOMGIT_COOKIE }}
+          ATOMGIT_COOKIE_FILE: ${{ secrets.ATOMGIT_COOKIE_FILE }}
+          CANN_DAILY_LIMIT: "1"
+          CANN_MAX_MINUTES: "40"
+        shell: bash
+        run: |
+          set -o pipefail
+          python cann_study.py | tee -a atomgit-report.jsonl
+
+      - name: Commit CANN study state
+        if: steps.credentials.outputs.available == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [ -f .cann-state.json ] && ! git diff --quiet -- .cann-state.json; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .cann-state.json 2>/dev/null || true
+            git commit -m "chore: update cann study state [skip ci]"
+            git push || echo "state push failed (non-fatal)"
+          else
+            echo "cann state unchanged or absent"
+          fi
+
       - name: Commit AtomCode state
         if: steps.credentials.outputs.available == 'true'
         continue-on-error: true
