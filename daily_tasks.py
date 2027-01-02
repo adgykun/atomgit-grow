@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -43,6 +44,13 @@ STATUS_TODO = 2
 
 DAILY_STAR = "daily-star-project"
 DAILY_UPDATE = "daily-update-project"
+
+# CANN 专属积分任务：给 CANN 组织下未 star 过的项目点 Star，每个 +50 CANN 积分
+# （独立于通用积分，可兑换 NPU 算力卡时；同一项目不重复发放）。
+CANN_GROUP = "CANN"
+GROUP_PROJECTS_PATH = "/api/v2/groups/%s/projects" % CANN_GROUP
+USER_STARRED_PATH = "/api/v2/projects/profile/%s/projects"
+CANN_STAR_PER_DAY = int(os.environ.get("CANN_STAR_PER_DAY", "10") or 10)
 
 EXTRA_HEADERS = {
     "X-Platform": "web",
@@ -106,6 +114,66 @@ def claim_all(session, cookie: str, base_url: str) -> Any:
 
 def claim_task(session, cookie: str, base_url: str, task_id: int) -> Any:
     return _call(session, cookie, "POST", base_url + CLAIM_PATH % task_id)
+
+
+def _username(cookie: str) -> str:
+    match = re.search(r"GitCodeUserName=([^;]+)", cookie)
+    return (match.group(1) if match else "") or ""
+
+
+def _starred_ids(session, cookie: str, base_url: str) -> set:
+    """当前账号已 Star 的全部项目 id（分页拉全）。"""
+    user = _username(cookie)
+    ids: set = set()
+    if not user:
+        return ids
+    for page in range(1, 12):
+        payload = _call(session, cookie, "GET", base_url + USER_STARRED_PATH % user,
+                        params={"user_name": user, "page": page, "per_page": 100,
+                                "visibility": "", "repo_type": 0, "repo_query_type": "starred"})
+        items = (payload or {}).get("content") or [] if isinstance(payload, dict) else []
+        for it in items:
+            if it.get("id") is not None:
+                ids.add(int(it["id"]))
+        if len(items) < 100:
+            break
+    return ids
+
+
+def _cann_projects(session, cookie: str, base_url: str) -> list:
+    """CANN 组织下全部项目（分页拉全）。"""
+    out = []
+    for page in range(1, 12):
+        payload = _call(session, cookie, "GET", base_url + GROUP_PROJECTS_PATH,
+                        params={"page": page, "per_page": 100})
+        items = (payload or {}).get("content") or [] if isinstance(payload, dict) else []
+        out.extend(items)
+        if len(items) < 100:
+            break
+    return out
+
+
+def star_cann_projects(session, cookie: str, base_url: str, limit: Optional[int] = None) -> dict:
+    """给 CANN 组织下未 Star 的项目点 Star（每天最多 limit 个，逐项目自动去重）。
+
+    每个新项目 +50 CANN 积分（2027-01-02 实测，流水 reason=Star 一个 CANN 项目）。
+    先用「我的 Star 列表」做差集，保证绝不重复点（重复点会取消 Star 反而丢积分）。
+    """
+    limit = CANN_STAR_PER_DAY if limit is None else int(limit)
+    starred = _starred_ids(session, cookie, base_url)
+    projects = _cann_projects(session, cookie, base_url)
+    candidates = [p for p in projects
+                  if p.get("id") is not None and int(p["id"]) not in starred]
+    done, failed = [], []
+    for p in candidates[:limit]:
+        pid = int(p["id"])
+        try:
+            _call(session, cookie, "POST", base_url + STAR_PATH % pid, body={})
+            done.append("%s(%s)" % (p.get("name_with_namespace") or p.get("name") or pid, pid))
+        except Exception as exc:  # noqa: BLE001
+            failed.append("%s: %s" % (pid, str(exc)[:80]))
+    return {"total_cann": len(projects), "starred_before": len(starred),
+            "picked": len(done), "starred": done, "failed": failed}
 
 
 def star_hot_project(session, cookie: str, base_url: str) -> str:
@@ -199,6 +267,13 @@ def run(*, env: Optional[Mapping[str, str]] = None) -> int:
             actions["skipped"].append(DAILY_UPDATE)
 
         report["daily"] = actions
+
+        # CANN 专属积分：每天给未 star 的 CANN 项目点 Star（+50 CANN 积分/个）
+        if CANN_STAR_PER_DAY > 0:
+            try:
+                report["cann_star"] = star_cann_projects(session, cookie, base_url)
+            except Exception as exc:  # noqa: BLE001
+                report["cann_star_error"] = str(exc)[:160]
 
         pending = [(name, task) for name, task in tasks.items()
                    if task.get("status") == STATUS_DONE_UNCLAIMED]
