@@ -51,6 +51,7 @@ CANN_GROUP = "CANN"
 GROUP_PROJECTS_PATH = "/api/v2/groups/%s/projects" % CANN_GROUP
 USER_STARRED_PATH = "/api/v2/projects/profile/%s/projects"
 CANN_STAR_PER_DAY = int(os.environ.get("CANN_STAR_PER_DAY", "10") or 10)
+CANN_STAR_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cann-star-state.json")
 
 EXTRA_HEADERS = {
     "X-Platform": "web",
@@ -160,20 +161,42 @@ def star_cann_projects(session, cookie: str, base_url: str, limit: Optional[int]
     先用「我的 Star 列表」做差集，保证绝不重复点（重复点会取消 Star 反而丢积分）。
     """
     limit = CANN_STAR_PER_DAY if limit is None else int(limit)
+    today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    state = {}
+    try:
+        with open(CANN_STAR_STATE, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+    except Exception:  # noqa: BLE001
+        state = {}
+    if state.get("date") != today:
+        state = {"date": today, "count": 0}
+    used = int(state.get("count") or 0)
+    remaining = max(0, limit - used)
     starred = _starred_ids(session, cookie, base_url)
     projects = _cann_projects(session, cookie, base_url)
+    if remaining <= 0:
+        return {"total_cann": len(projects), "starred_before": len(starred),
+                "skipped": True, "note": "today quota reached (%d/%d)" % (used, limit),
+                "picked": 0, "starred": [], "failed": []}
     candidates = [p for p in projects
                   if p.get("id") is not None and int(p["id"]) not in starred]
     done, failed = [], []
-    for p in candidates[:limit]:
+    for p in candidates[:remaining]:
         pid = int(p["id"])
         try:
             _call(session, cookie, "POST", base_url + STAR_PATH % pid, body={})
             done.append("%s(%s)" % (p.get("name_with_namespace") or p.get("name") or pid, pid))
         except Exception as exc:  # noqa: BLE001
             failed.append("%s: %s" % (pid, str(exc)[:80]))
+    state["count"] = used + len(done)
+    try:
+        with open(CANN_STAR_STATE, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1, sort_keys=True)
+    except Exception:  # noqa: BLE001
+        pass
     return {"total_cann": len(projects), "starred_before": len(starred),
-            "picked": len(done), "starred": done, "failed": failed}
+            "picked": len(done), "starred": done, "failed": failed,
+            "today_count": state["count"], "daily_limit": limit}
 
 
 def star_hot_project(session, cookie: str, base_url: str) -> str:
